@@ -1,0 +1,27 @@
+[theme]
+base = "light"
+primaryColor = "#0D47A1"
+backgroundColor = "#FAF7F2"
+secondaryBackgroundColor = "#F1EDE4"
+textColor = "#23272E"
+
+[server]
+headless = true
+port = 8501
+address = "0.0.0.0"
+maxUploadSize = 15
+maxMessageSize = 200
+enableXsrfProtection = true
+enableCORS = true
+enableWebsocketCompression = false
+fileWatcherType = "none"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = false
+
+[logger]
+level = "info"

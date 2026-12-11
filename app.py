@@ -1,0 +1,1094 @@
+"""app.py — Streamlit: panel de merchandising (Admin + Merchandiser)."""
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, timedelta
+
+from fechas import ATAJOS, calcular_rango
+
+import pandas as pd
+import streamlit as st
+
+import database as db
+import imagenes
+import importar_rutas
+from pdf_report import (generar_reporte_dia, generar_reporte_periodo,
+                        resumen_periodo)
+
+st.set_page_config(page_title="GLCD TEXAS TIME MANAGEMENT", page_icon="🏪",
+                   layout="wide")
+
+CSS_MOVIL = """
+<style>
+/* ============================================================
+   GLCD TEXAS TIME MANAGEMENT — hoja de estilos de la interfaz
+   ------------------------------------------------------------
+   Bloque 1 de 2 · TEMA CLARO  (variable CSS_MOVIL de app.py)
+   Versión serena: la misma identidad navy + cobre, con el cromo
+   bajado y el fondo menos blanco para que no encandile. Una sola
+   familia fría manda; el cobre aparece sólo como acento.
+   Todos los tokens viven en :root.
+   ============================================================ */
+:root{
+  --mt-fondo:#F1EEE8;
+  --mt-superficie:#FBF9F6;
+  --mt-superficie-2:#E9E4DB;
+  --mt-superficie-3:#F5F1EA;
+  --mt-texto:#22282B;
+  --mt-texto-suave:#5A6469;
+  --mt-titulo:#2C5570;
+  --mt-navy:#2C5570;
+  --mt-navy-fuerte:#20415A;
+  --mt-navy-suave:#E4EBF0;
+  --mt-cobre:#9A6238;
+  --mt-cobre-texto:#7E4E2B;
+  --mt-cobre-suave:#F2E7DC;
+  --mt-btn:#2C5570;
+  --mt-btn-hover:#20415A;
+  --mt-borde:#DFD8CD;
+  --mt-borde-fuerte:#C6BCAC;
+  --mt-anillo:rgba(44,85,112,.32);
+  --mt-sombra:0 1px 1px rgba(34,40,43,.03), 0 6px 18px rgba(34,40,43,.05);
+  --mt-sombra-fuerte:0 1px 2px rgba(34,40,43,.05), 0 12px 30px rgba(34,40,43,.08);
+  --mt-radio:12px;
+  --mt-radio-sm:9px;
+  --mt-ritmo:1;
+  --mt-esp:calc(1rem * var(--mt-ritmo));
+  --mt-ancho:1080px;
+  --mt-dur:140ms;
+  --mt-curva:cubic-bezier(.22,.68,.24,1);
+  --mt-exito:#3F6B4E; --mt-exito-fondo:#E7EFE9; --mt-exito-borde:#C7DCCD;
+  --mt-aviso:#7A5A1E; --mt-aviso-fondo:#F5EDDD; --mt-aviso-borde:#E2D2B2;
+  --mt-error:#94413B; --mt-error-fondo:#F6E7E5; --mt-error-borde:#E5C8C4;
+  --mt-info:#2C5570;  --mt-info-fondo:#E8EEF2;  --mt-info-borde:#C8D8E2;
+}
+
+html, body, [data-testid="stAppViewContainer"]{
+  font-family:"Segoe UI","Segoe UI Variable Text",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
+  color:var(--mt-texto);
+  line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+}
+[data-testid="stAppViewContainer"]{background-color:var(--mt-fondo)}
+::selection{background:rgba(44,85,112,.16);color:var(--mt-navy-fuerte)}
+
+/* ---- franja superior: un hilo, no un degradado llamativo ---- */
+[data-testid="stHeader"]{background-color:transparent}
+[data-testid="stHeader"]::after{
+  content:"";position:absolute;top:0;left:0;right:0;height:3px;
+  background:linear-gradient(90deg,#2C5570 0%,#3E6B85 62%,#9A6238 100%);opacity:.9;
+}
+[data-testid="stDecoration"]{
+  background:linear-gradient(90deg,#2C5570 0%,#3E6B85 62%,#9A6238 100%);height:3px;opacity:.9;
+}
+[data-testid="stToolbar"]{background:transparent}
+
+/* ---- tipografía: peso medio, nada grita ---- */
+h1,h2,h3,h4{color:var(--mt-titulo)!important;letter-spacing:-.012em;font-weight:600;line-height:1.3}
+h1{font-size:1.6rem}h2{font-size:1.3rem}h3{font-size:1.06rem}h4{font-size:.98rem}
+p,li{color:var(--mt-texto);line-height:1.62}
+a{color:var(--mt-navy);text-underline-offset:2px;text-decoration-thickness:1px}
+a:hover{color:var(--mt-navy-fuerte)}
+hr{border-color:var(--mt-borde);margin:calc(1.2rem * var(--mt-ritmo)) 0;opacity:.8}
+[data-testid="stCaptionContainer"] p{color:var(--mt-texto-suave);font-size:.78rem;letter-spacing:.004em;line-height:1.55}
+
+/* ---- barra lateral ---- */
+[data-testid="stSidebar"],[data-testid="stSidebarContent"]{background-color:var(--mt-superficie-2)}
+[data-testid="stSidebar"]{border-right:1px solid var(--mt-borde)}
+[data-testid="stSidebar"] h1,[data-testid="stSidebar"] h2,[data-testid="stSidebar"] h3{color:var(--mt-titulo)!important}
+[data-testid="stSidebarNav"] a{border-radius:var(--mt-radio-sm);min-height:44px;display:flex;align-items:center;
+  transition:background-color var(--mt-dur) var(--mt-curva),color var(--mt-dur) var(--mt-curva)}
+[data-testid="stSidebarNav"] a:hover{background-color:var(--mt-superficie)}
+
+/* ---- contenedor ---- */
+[data-testid="stMainBlockContainer"]{max-width:var(--mt-ancho);margin:0 auto}
+[data-testid="stVerticalBlock"]{gap:calc(.9rem * var(--mt-ritmo))}
+
+/* ---- tarjetas de formulario ---- */
+[data-testid="stForm"]{
+  background-color:var(--mt-superficie);
+  border:1px solid var(--mt-borde);
+  border-radius:var(--mt-radio);
+  box-shadow:var(--mt-sombra);
+  padding:calc(1.4rem * var(--mt-ritmo)) calc(1.5rem * var(--mt-ritmo));
+  transition:border-color var(--mt-dur) var(--mt-curva),box-shadow var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stForm"]:focus-within{border-color:var(--mt-borde-fuerte);box-shadow:var(--mt-sombra-fuerte)}
+
+/* ---- botones ---- */
+[data-testid="stBaseButton-primary"],
+[data-testid="stBaseButton-secondary"],
+[data-testid="stBaseButton-tertiary"]{
+  border-radius:var(--mt-radio-sm);
+  font-weight:600;letter-spacing:.005em;min-height:44px;
+  transition:background-color var(--mt-dur) var(--mt-curva),border-color var(--mt-dur) var(--mt-curva),
+             color var(--mt-dur) var(--mt-curva),box-shadow var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stBaseButton-primary"]{
+  background-color:var(--mt-btn)!important;border-color:var(--mt-btn)!important;color:#FBF9F6!important;
+  box-shadow:0 1px 2px rgba(34,40,43,.10);
+}
+[data-testid="stBaseButton-primary"]:hover{background-color:var(--mt-btn-hover)!important;border-color:var(--mt-btn-hover)!important}
+[data-testid="stBaseButton-secondary"]{
+  background-color:var(--mt-superficie)!important;color:var(--mt-navy)!important;
+  border:1px solid var(--mt-borde-fuerte)!important;
+}
+[data-testid="stBaseButton-secondary"]:hover{border-color:var(--mt-navy)!important;background-color:var(--mt-superficie-3)!important}
+[data-testid="stBaseButton-tertiary"]{color:var(--mt-texto-suave)!important;background:transparent!important;border-color:transparent!important}
+[data-testid="stBaseButton-tertiary"]:hover{color:var(--mt-navy)!important;background-color:rgba(44,85,112,.06)!important}
+[data-testid="stFormSubmitButton"] button{width:100%}
+[data-testid="stBaseButton-primary"]:focus-visible,
+[data-testid="stBaseButton-secondary"]:focus-visible,
+[data-testid="stBaseButton-tertiary"]:focus-visible{outline:2px solid var(--mt-anillo);outline-offset:2px}
+[data-testid="stBaseButton-primary"]:disabled,
+[data-testid="stBaseButton-secondary"]:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+
+/* ---- campos ---- */
+[data-baseweb="input"],[data-baseweb="textarea"],[data-baseweb="select"]>div{
+  background-color:var(--mt-superficie);border-radius:var(--mt-radio-sm)!important;
+  transition:border-color var(--mt-dur) var(--mt-curva),box-shadow var(--mt-dur) var(--mt-curva);
+}
+[data-baseweb="input"]:focus-within,[data-baseweb="textarea"]:focus-within,[data-baseweb="select"]:focus-within{
+  border-color:var(--mt-navy)!important;box-shadow:0 0 0 2px var(--mt-anillo)!important;
+}
+[data-baseweb="input"] input,[data-baseweb="textarea"] textarea{min-height:44px;color:var(--mt-texto)}
+[data-baseweb="popover"],[data-baseweb="menu"]{background-color:var(--mt-superficie)!important;border:1px solid var(--mt-borde)!important}
+[data-baseweb="menu"] [role="option"]{min-height:44px;color:var(--mt-texto)}
+[data-baseweb="menu"] [role="option"]:hover{background-color:var(--mt-navy-suave)}
+[data-testid="stCheckbox"] label{min-height:44px;display:flex;align-items:center;gap:.6rem;cursor:pointer}
+[data-testid="stCheckbox"] input{accent-color:var(--mt-navy)}
+[data-testid="stProgressBar"]>div{background-color:var(--mt-superficie-2);border-radius:99px}
+[data-testid="stProgressBar"]>div>div{background:linear-gradient(90deg,var(--mt-navy),var(--mt-cobre));border-radius:99px}
+[data-testid="stSpinner"]{color:var(--mt-navy)}
+
+/* ---- pestañas ---- */
+[data-testid="stTabs"] [role="tablist"]{gap:.2rem;border-bottom:1px solid var(--mt-borde)}
+[data-testid="stTabs"] [role="tab"]{
+  border-radius:var(--mt-radio-sm) var(--mt-radio-sm) 0 0;padding:.55rem 1rem;min-height:44px;
+  font-weight:550;color:var(--mt-texto-suave);background:transparent;
+  transition:color var(--mt-dur) var(--mt-curva),background-color var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stTabs"] [role="tab"]:hover{color:var(--mt-navy);background:rgba(251,249,246,.7)}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"]{color:var(--mt-navy);background:var(--mt-superficie);font-weight:650}
+[data-testid="stTabs"] [role="tab"]:focus-visible{outline:2px solid var(--mt-anillo);outline-offset:-2px}
+[data-testid="stTabs"] [data-baseweb="tab-highlight"]{background-color:var(--mt-cobre);height:2px}
+
+/* ---- métricas: el número manda, el resto se retira ---- */
+[data-testid="stMetric"]{
+  background-color:var(--mt-superficie);border:1px solid var(--mt-borde);
+  border-left:3px solid var(--mt-cobre);border-radius:var(--mt-radio);
+  padding:calc(.95rem * var(--mt-ritmo)) calc(1.1rem * var(--mt-ritmo));
+  box-shadow:var(--mt-sombra);
+  transition:border-color var(--mt-dur) var(--mt-curva),box-shadow var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stMetric"]:hover{box-shadow:var(--mt-sombra-fuerte)}
+[data-testid="stMetricLabel"] p{
+  color:var(--mt-texto-suave)!important;font-weight:550;font-size:.72rem;letter-spacing:.07em;
+  text-transform:uppercase;margin:0 0 .3rem;
+}
+[data-testid="stMetricValue"]{
+  color:var(--mt-navy)!important;font-weight:650;font-size:1.75rem;letter-spacing:-.02em;line-height:1.15;
+  font-variant-numeric:tabular-nums;
+}
+
+/* ---- desplegables ---- */
+[data-testid="stExpander"]{
+  background-color:var(--mt-superficie);border:1px solid var(--mt-borde)!important;
+  border-radius:var(--mt-radio)!important;overflow:hidden;box-shadow:none;
+}
+[data-testid="stExpander"] summary{
+  font-weight:600;color:var(--mt-navy);padding:calc(.8rem * var(--mt-ritmo)) 1.05rem;min-height:44px;
+  display:flex;align-items:center;cursor:pointer;
+  transition:background-color var(--mt-dur) var(--mt-curva),color var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stExpander"] summary:hover{background-color:var(--mt-superficie-3)}
+[data-testid="stExpander"][open] summary{border-bottom:1px solid var(--mt-borde)}
+[data-testid="stExpander"] summary:focus-visible{outline:2px solid var(--mt-anillo);outline-offset:-2px}
+
+/* ---- tablas ---- */
+[data-testid="stDataFrame"],[data-testid="stDataEditor"]{
+  border:1px solid var(--mt-borde);border-radius:var(--mt-radio);overflow:hidden;
+  box-shadow:var(--mt-sombra);background-color:var(--mt-superficie);
+}
+/* st.table sí es HTML: acá sí se pueden pintar filas alternas y hover.
+   st.dataframe dibuja en canvas y no acepta CSS de filas. */
+[data-testid="stTable"]{
+  border:1px solid var(--mt-borde);border-radius:var(--mt-radio);overflow:hidden;
+  box-shadow:var(--mt-sombra);background-color:var(--mt-superficie);
+}
+[data-testid="stTable"] table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+[data-testid="stTable"] thead th{
+  background-color:var(--mt-superficie-2);color:var(--mt-navy);font-size:.72rem;letter-spacing:.07em;
+  text-transform:uppercase;font-weight:650;text-align:left;padding:.7rem .9rem;
+  border-bottom:1px solid var(--mt-borde-fuerte);position:sticky;top:0;z-index:1;
+}
+[data-testid="stTable"] tbody td{padding:.68rem .9rem;border-bottom:1px solid var(--mt-borde);font-size:.88rem}
+[data-testid="stTable"] tbody tr:nth-child(even){background-color:var(--mt-superficie-3)}
+[data-testid="stTable"] tbody tr:hover{background-color:var(--mt-navy-suave)}
+[data-testid="stTable"] tbody tr:last-child td{border-bottom:0}
+[data-testid="stTable"] tbody tr{transition:background-color var(--mt-dur) var(--mt-curva)}
+
+/* ---- avisos: color semántico apagado, borde fino ---- */
+[data-testid="stAlertContainer"]{
+  border-radius:var(--mt-radio);border:1px solid var(--mt-info-borde);
+  border-left:3px solid var(--mt-info);background-color:var(--mt-info-fondo)!important;
+  padding:calc(.8rem * var(--mt-ritmo)) 1rem;color:var(--mt-texto);
+}
+[data-testid="stAlertContainer"]:has([data-baseweb="notification"][kind="positive"]),
+[data-testid="stAlertContainer"].stSuccess{border-color:var(--mt-exito-borde);border-left-color:var(--mt-exito);background-color:var(--mt-exito-fondo)!important}
+[data-testid="stAlertContainer"]:has([data-baseweb="notification"][kind="warning"]),
+[data-testid="stAlertContainer"].stWarning{border-color:var(--mt-aviso-borde);border-left-color:var(--mt-aviso);background-color:var(--mt-aviso-fondo)!important}
+[data-testid="stAlertContainer"]:has([data-baseweb="notification"][kind="negative"]),
+[data-testid="stAlertContainer"].stError{border-color:var(--mt-error-borde);border-left-color:var(--mt-error);background-color:var(--mt-error-fondo)!important}
+[data-testid="stAlertContainer"] p{margin:0;font-size:.88rem;line-height:1.55}
+[data-testid="stToast"]{background-color:var(--mt-superficie)!important;border:1px solid var(--mt-borde-fuerte)!important;
+  border-radius:var(--mt-radio)!important;box-shadow:var(--mt-sombra-fuerte)!important;color:var(--mt-texto)!important}
+
+/* ---- subida de fotos ---- */
+[data-testid="stFileUploaderDropzone"]{
+  border:1px dashed var(--mt-borde-fuerte);border-radius:var(--mt-radio);
+  background-color:var(--mt-superficie-3);padding:calc(1.2rem * var(--mt-ritmo)) 1rem;
+  text-align:center;min-height:96px;
+  transition:border-color var(--mt-dur) var(--mt-curva),background-color var(--mt-dur) var(--mt-curva);
+}
+[data-testid="stFileUploaderDropzone"]:hover,[data-testid="stFileUploaderDropzone"]:focus-within{
+  border-color:var(--mt-cobre);background-color:var(--mt-cobre-suave);
+}
+[data-testid="stFileUploaderDropzone"] small{color:var(--mt-texto-suave)}
+
+/* ---- acceso (login) ---- */
+.marca-login{display:flex;align-items:center;justify-content:center;gap:1rem;margin:.5rem 0 .3rem}
+.marca-login-linea{height:1px;width:72px;background:linear-gradient(90deg,transparent,var(--mt-cobre));opacity:.6}
+.marca-login-linea:last-of-type{background:linear-gradient(90deg,var(--mt-cobre),transparent)}
+.marca-login-emblem{
+  width:58px;height:58px;border-radius:15px;
+  background:linear-gradient(158deg,#3E6B85 0%,#28495C 62%,#8A5A34 148%);
+  color:#F2F6F8;display:flex;align-items:center;justify-content:center;
+  font-weight:650;font-size:1.2rem;letter-spacing:.04em;
+  box-shadow:0 6px 18px rgba(40,73,92,.22),inset 0 1px 0 rgba(255,255,255,.12);
+}
+.marca-login-lema{
+  text-align:center;font-size:.68rem;letter-spacing:.24em;text-transform:uppercase;
+  color:var(--mt-texto-suave);margin:.45rem 0 0;font-weight:550;
+}
+.subtitulo-login{text-align:center;color:var(--mt-texto-suave);font-size:.92rem;margin:.2rem 0 1rem}
+[data-testid="stMainBlockContainer"]:has(.marca-login) h1{text-align:center;margin:.5rem 0 .2rem}
+[data-testid="stMainBlockContainer"]:has(.marca-login) [data-testid="stForm"]{
+  max-width:440px;margin-left:auto;margin-right:auto;border-top:2px solid var(--mt-cobre);
+}
+
+/* ---- móvil primero: 44 px reales y métricas en fila ---- */
+@media (max-width:768px){
+  .stButton>button,.stDownloadButton>button,
+  [data-testid="stBaseButton-primary"],
+  [data-testid="stBaseButton-secondary"],
+  [data-testid="stBaseButton-tertiary"]{min-height:48px;padding:.7rem 1rem}
+  .stTextInput input,[data-baseweb="input"] input{min-height:46px}
+  [data-testid="stForm"]{padding:calc(1.15rem * var(--mt-ritmo)) calc(1rem * var(--mt-ritmo))}
+  .marca-login-linea{width:42px}
+  .marca-login-lema{letter-spacing:.15em}
+  h1{font-size:1.42rem}h2{font-size:1.18rem}
+  [data-testid="stMetric"]{
+    padding:.8rem .95rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;
+  }
+  [data-testid="stMetricLabel"] p{margin:0}
+  [data-testid="stMetricValue"]{font-size:1.35rem;text-align:right}
+  [data-testid="stTabs"] [role="tab"]{padding:.7rem .9rem;min-height:48px}
+  [data-testid="stExpander"] summary{padding:.95rem 1rem;min-height:48px}
+  [data-testid="stTable"] thead th{padding:.65rem .7rem;font-size:.66rem}
+  [data-testid="stTable"] tbody td{padding:.65rem .7rem;font-size:.83rem}
+}
+</style>
+"""
+
+CSS_OSCURO = """
+<style>
+/* ============================================================
+   Bloque 2 de 2 · TEMA OSCURO  (variable CSS_OSCURO de app.py)
+   Es el tema recomendado por defecto: una sola familia fría
+   (pizarra petróleo) con un único acento cálido apagado.
+   Nada de blanco puro ni de azules eléctricos: la mirada descansa.
+   ============================================================ */
+:root{
+  --mt-fondo:#101619;
+  --mt-superficie:#171F23;
+  --mt-superficie-2:#131A1D;
+  --mt-superficie-3:#1D262B;
+  --mt-texto:#D6DEE1;
+  --mt-texto-suave:#9BA8AD;
+  --mt-titulo:#C3D2DA;
+  --mt-navy:#8FB0C4;
+  --mt-navy-fuerte:#AEC7D6;
+  --mt-navy-suave:#1B252B;
+  --mt-cobre:#C08457;
+  --mt-cobre-texto:#D2A177;
+  --mt-cobre-suave:#241D17;
+  --mt-btn:#3E6B85;
+  --mt-btn-hover:#4A7B96;
+  --mt-borde:#252F34;
+  --mt-borde-fuerte:#37444A;
+  --mt-anillo:rgba(143,176,196,.42);
+  --mt-sombra:0 1px 1px rgba(0,0,0,.28), 0 6px 18px rgba(0,0,0,.26);
+  --mt-sombra-fuerte:0 1px 2px rgba(0,0,0,.34), 0 12px 30px rgba(0,0,0,.36);
+  --mt-exito:#8FB89C; --mt-exito-fondo:#16211B; --mt-exito-borde:#2A3D31;
+  --mt-aviso:#D0AE6E; --mt-aviso-fondo:#221E15; --mt-aviso-borde:#3E3524;
+  --mt-error:#D19A93; --mt-error-fondo:#241A19; --mt-error-borde:#412D2B;
+  --mt-info:#9FBACB;  --mt-info-fondo:#161E23;  --mt-info-borde:#2B383F;
+}
+[data-testid="stAppViewContainer"]{background-color:var(--mt-fondo)}
+[data-testid="stHeader"]{background-color:transparent}
+[data-testid="stHeader"]::after{background:linear-gradient(90deg,#3E6B85 0%,#4A7B96 58%,#C08457 100%);opacity:.75}
+[data-testid="stDecoration"]{background:linear-gradient(90deg,#3E6B85 0%,#4A7B96 58%,#C08457 100%);opacity:.75}
+[data-testid="stSidebar"],[data-testid="stSidebarContent"]{background-color:var(--mt-superficie-2)!important}
+[data-testid="stSidebar"]{border-right:1px solid var(--mt-borde)!important}
+[data-testid="stSidebarNav"] a:hover{background-color:var(--mt-superficie-3)}
+/* La regla original forzaba color sobre TODO span, lo que mataba los
+   acentos y las pastillas de estado. Se acota a texto real. */
+h1,h2,h3,h4{color:var(--mt-titulo)!important}
+p,li,td,label{color:var(--mt-texto)!important}
+th{color:var(--mt-navy)!important}
+[data-testid="stMarkdownContainer"] p{color:var(--mt-texto)!important}
+[data-testid="stMetricLabel"] p{color:var(--mt-texto-suave)!important}
+[data-testid="stMetricValue"]{color:var(--mt-navy)!important}
+[data-testid="stCaptionContainer"] p{color:var(--mt-texto-suave)!important}
+[data-baseweb="input"] input,[data-baseweb="textarea"] textarea{color:var(--mt-texto)!important;caret-color:var(--mt-cobre)}
+[data-baseweb="input"],[data-baseweb="textarea"],[data-baseweb="select"]>div{
+  background-color:var(--mt-superficie-3)!important;border-color:var(--mt-borde-fuerte)!important}
+[data-baseweb="select"] select,[data-baseweb="select"] div{color:var(--mt-texto)!important}
+[data-baseweb="popover"],[data-baseweb="menu"]{background-color:var(--mt-superficie)!important;border-color:var(--mt-borde-fuerte)!important}
+[data-baseweb="menu"] li,[data-baseweb="menu"] [role="option"]{color:var(--mt-texto)!important}
+[data-baseweb="menu"] [role="option"]:hover{background-color:var(--mt-superficie-3)!important}
+[data-testid="stForm"]{background-color:var(--mt-superficie);border-color:var(--mt-borde)}
+[data-testid="stBaseButton-primary"]{color:#F2F6F8!important}
+[data-testid="stBaseButton-secondary"]{background-color:var(--mt-superficie-3)!important;color:var(--mt-navy)!important;border-color:var(--mt-borde-fuerte)!important}
+[data-testid="stBaseButton-secondary"]:hover{border-color:var(--mt-navy)!important;background-color:#222C32!important}
+[data-testid="stBaseButton-tertiary"]{color:var(--mt-texto-suave)!important}
+[data-testid="stBaseButton-tertiary"]:hover{color:var(--mt-navy)!important;background-color:rgba(143,176,196,.09)!important}
+[data-testid="stMetric"]{background-color:var(--mt-superficie);border-color:var(--mt-borde);border-left-color:var(--mt-cobre)}
+[data-testid="stExpander"]{background-color:var(--mt-superficie);border-color:var(--mt-borde)!important}
+[data-testid="stExpander"] summary{color:var(--mt-navy)!important}
+[data-testid="stExpander"] summary:hover{background-color:var(--mt-superficie-3)}
+[data-testid="stTabs"] [role="tab"]{color:var(--mt-texto-suave)}
+[data-testid="stTabs"] [role="tab"]:hover{color:var(--mt-navy);background:rgba(143,176,196,.07)}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"]{background:var(--mt-superficie);color:var(--mt-navy)!important}
+[data-testid="stTable"]{background-color:var(--mt-superficie);border-color:var(--mt-borde)}
+[data-testid="stTable"] thead th{background-color:var(--mt-superficie-2);border-bottom-color:var(--mt-borde-fuerte)}
+[data-testid="stTable"] tbody td{border-bottom-color:var(--mt-borde)}
+[data-testid="stTable"] tbody tr:nth-child(even){background-color:#1A2226}
+[data-testid="stTable"] tbody tr:hover{background-color:#1F2A30}
+[data-testid="stDataFrame"],[data-testid="stDataEditor"]{border-color:var(--mt-borde);background-color:var(--mt-superficie)}
+[data-testid="stFileUploaderDropzone"]{background-color:var(--mt-superficie-2)!important;border-color:var(--mt-borde-fuerte)}
+[data-testid="stFileUploaderDropzone"]:hover{border-color:var(--mt-cobre);background-color:var(--mt-superficie-3)!important}
+[data-testid="stProgressBar"]>div{background-color:var(--mt-superficie-3)}
+.marca-login-emblem{
+  background:linear-gradient(158deg,#4A7B96 0%,#2C5164 62%,#8A5A34 148%);
+  box-shadow:0 6px 20px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.10);
+}
+</style>
+"""
+
+
+def _inyectar_estilos() -> None:
+    st.markdown(CSS_MOVIL, unsafe_allow_html=True)
+    if st.session_state.get("oscuro"):
+        st.markdown(CSS_OSCURO, unsafe_allow_html=True)
+
+
+def _coordenadas() -> tuple:
+    """Lat/lon SOLO desde el GPS del navegador (obligatorio para clock)."""
+    try:
+        from streamlit_geolocation import streamlit_geolocation
+        ubicacion = streamlit_geolocation()
+        if ubicacion and ubicacion.get("latitude") is not None:
+            st.session_state["gps"] = (float(ubicacion["latitude"]),
+                                       float(ubicacion["longitude"]))
+            st.success("📍 Ubicación capturada.")
+    except Exception:
+        pass
+    gps = st.session_state.get("gps")
+    if gps:
+        st.caption(f"📍 GPS: {gps[0]:.5f}, {gps[1]:.5f}")
+    else:
+        st.caption("📍 Toca el botón de ubicación y concede el permiso "
+                   "para poder registrar tu clock in/out.")
+    return gps
+
+
+
+def iniciar_sesion() -> None:
+    st.markdown(
+        '<div class="marca-login">'
+        '  <div class="marca-login-linea"></div>'
+        '  <div class="marca-login-emblem">GL</div>'
+        '  <div class="marca-login-linea"></div>'
+        '</div>'
+        '<div class="marca-login-lema">'
+        'Control de jornada y rutas · Texas</div>',
+        unsafe_allow_html=True,
+    )
+    st.title("GLCD TEXAS TIME MANAGEMENT")
+    st.markdown(
+        '<p class="subtitulo-login">Accede con tu cuenta de equipo para '
+        'gestionar rutas, visitas e incidencias.</p>',
+        unsafe_allow_html=True,
+    )
+    with st.form("login"):
+        usuario = st.text_input("Usuario")
+        password = st.text_input("Contraseña", type="password")
+        if st.form_submit_button("Entrar", type="primary"):
+            datos = db.autenticar(usuario, password)
+            if datos is None:
+                bloqueo = db.estado_bloqueo(usuario)
+                if bloqueo:
+                    st.error(f"Demasiados intentos fallidos. Espera "
+                             f"{bloqueo // 60 + 1} min antes de reintentar.")
+                else:
+                    st.error("Usuario o contraseña incorrectos (o cuenta "
+                             "desactivada).")
+            else:
+                st.session_state["usuario"] = datos
+                st.rerun()
+
+
+# --------------------------------------------------------- reportes
+def bloque_reporte(merch_id: int, fecha: str):
+    """Genera el PDF del día y muestra el botón de descarga."""
+    try:
+        pdf = generar_reporte_dia(merch_id, fecha)
+    except Exception as exc:
+        st.error(f"No se pudo generar el PDF: {exc}")
+        return
+    st.download_button(
+        "⬇️ Descargar PDF del día",
+        data=pdf, file_name=f"reporte_{fecha}_{merch_id}.pdf",
+        mime="application/pdf")
+
+
+def bloque_periodo(merch_id: int, desde, hasta, clave: str = "per"):
+    """Tabla de tiempos del rango + PDF descargable.
+
+    `desde`/`hasta` son objetos date. La tabla en pantalla y el PDF salen de
+    la misma función (pdf_report.resumen_periodo), así nunca se contradicen.
+    """
+    d_ini, d_fin = desde.isoformat(), hasta.isoformat()
+    try:
+        filas = resumen_periodo(merch_id, d_ini, d_fin)
+    except Exception as exc:
+        st.error(f"No se pudo leer el período: {exc}")
+        return
+
+    if not filas:
+        st.info("No hay actividad registrada en ese período. "
+                "Los tiempos aparecen cuando hay clock in/out o visitas.")
+        return
+
+    total_min = sum(f["minutos"] for f in filas)
+    total_tiendas = sum(len(f["visitas"]) for f in filas)
+    horas, minutos = divmod(int(round(total_min)), 60)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Horas del período", f"{horas} h {minutos:02d} min")
+    c2.metric("Tiendas visitadas", total_tiendas)
+    c3.metric("Días con actividad", len(filas))
+
+    tabla = []
+    for f in filas:
+        h, m = divmod(int(round(f["minutos"])), 60)
+        tabla.append({
+            "Día": f["fecha"],
+            "Entrada": (f["entrada"] or "--:--")[11:16],
+            "Salida": ((f["salida"] or "--:--")[11:16]
+                       + (" *" if f["abierta"] else "")),
+            "Horas": f"{h} h {m:02d} min",
+            "Tiendas": len(f["visitas"]),
+        })
+    st.dataframe(pd.DataFrame(tabla), hide_index=True, width="stretch")
+    if any(f["abierta"] for f in filas):
+        st.caption("* jornada sin clock out registrado")
+
+    try:
+        pdf = generar_reporte_periodo(merch_id, d_ini, d_fin)
+    except Exception as exc:
+        st.error(f"No se pudo generar el PDF del período: {exc}")
+        return
+    st.download_button(
+        "⬇️ Descargar PDF del período",
+        data=pdf, file_name=f"reporte_{d_ini}_a_{d_fin}_{merch_id}.pdf",
+        mime="application/pdf", key=f"dl_{clave}_{merch_id}")
+
+
+def selector_periodo(clave: str):
+    """Devuelve (desde, hasta) con atajos de semana y rango manual."""
+    hoy_dt = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
+    atajo = st.radio(
+        "Período",
+        list(ATAJOS),
+        horizontal=True, key=f"atajo_{clave}")
+    if atajo != "Elegir fechas":
+        return calcular_rango(atajo, hoy_dt)
+    rango = st.date_input(
+        "Desde / hasta", value=(hoy_dt - timedelta(days=6), hoy_dt),
+        max_value=hoy_dt, key=f"rango_{clave}")
+    if isinstance(rango, tuple) and len(rango) == 2:
+        return rango[0], rango[1]
+    return hoy_dt - timedelta(days=6), hoy_dt
+
+
+# ------------------------------------------------------------ admin
+def _validar_hora(texto: str) -> bool:
+    """True si `texto` es una hora válida con formato HH:MM."""
+    try:
+        datetime.strptime((texto or "").strip(), "%H:%M")
+        return True
+    except ValueError:
+        return False
+
+
+def historial_kpis(dias: int = 14) -> pd.DataFrame:
+    """Visitas e incidencias por fecha de los últimos `dias` días."""
+    fechas = [(db.ahora() - timedelta(days=d)).strftime("%Y-%m-%d")
+              for d in range(dias - 1, -1, -1)]
+    visitas = dict.fromkeys(fechas, 0)
+    incidencias = dict.fromkeys(fechas, 0)
+    with db._conexion() as con:
+        rutas = con.execute(
+            "SELECT id, fecha FROM rutas WHERE fecha BETWEEN ? AND ?",
+            (fechas[0], fechas[-1])).fetchall()
+    for r in rutas:
+        if r["fecha"] in visitas:
+            visitas[r["fecha"]] += len(db.listar_visitas(r["id"]))
+    for i in db.listar_incidencias(fecha=None):
+        if i["fecha"] in incidencias:
+            incidencias[i["fecha"]] += 1
+    return pd.DataFrame({
+        "Fecha": fechas,
+        "Visitas": [visitas[f] for f in fechas],
+        "Incidencias": [incidencias[f] for f in fechas],
+    })
+
+
+def vista_admin(yo: dict) -> None:
+    st.title(f"Hola, {yo['nombre']}")
+    hoy = db.hoy()
+
+    k = db.kpis_admin(hoy)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Visitas de hoy", k["visitas"])
+    c2.metric("Incidencias de hoy", k["incidencias"])
+    c3.metric("Pendientes", k["pendientes"])
+    c4.metric("Fecha", hoy)
+
+    (pestaña_kpis, pestaña1, pestaña2, pestaña3, pestaña4,
+     pestaña5) = st.tabs(
+        ["Resumen", "Rutas", "Usuarios", "Incidencias", "Reportes",
+         "📍 Ubicaciones"])
+
+    # ------------------------------------------------ KPIs con gráficas
+    with pestaña_kpis:
+        st.subheader("Actividad de los últimos 14 días")
+        df_kpi = historial_kpis(14)
+        if df_kpi[["Visitas", "Incidencias"]].sum().sum() == 0:
+            st.info("Aún no hay visitas ni incidencias registradas.")
+        else:
+            st.bar_chart(df_kpi.set_index("Fecha"))
+            with st.expander("Ver tabla de datos"):
+                st.dataframe(df_kpi)
+            tipos = pd.Series(
+                [i["tipo"] for i in db.listar_incidencias(fecha=None)
+                 if i["fecha"] in set(df_kpi["Fecha"])]).value_counts()
+            if not tipos.empty:
+                st.subheader("Incidencias por tipo (últimos 14 días)")
+                st.bar_chart(tipos)
+
+    # --------------------------------------------------------- rutas
+    with pestaña1:
+        usuarios = db.listar_usuarios()
+        merchs = [u for u in usuarios if u["rol"].lower() != "admin"]
+        if merchs:
+            st.subheader("Asignar ruta del día")
+            elegido = st.selectbox(
+                "Merchandiser", merchs, format_func=lambda u: u["nombre"])
+            st.markdown("**Importar una ruta pegada**")
+            st.caption("Pega el mensaje tal como llega (por ejemplo de "
+                       "WhatsApp). No se guarda nada: la ruta se precarga en "
+                       "la cuadrícula para que la revises antes de guardar.")
+            texto_ruta = st.text_area(
+                "Ruta pegada", key="texto_ruta_pegada", height=170,
+                label_visibility="collapsed",
+                placeholder="Ruta de Santiago (actualizada)\n"
+                            "1.\t#6742 CVS y Más, Channelview, 814 Sheldon "
+                            "Rd: temprano. Check-in y merchandising.")
+            no_reconocidas = st.session_state.get("ruta_imp_olvidadas") or []
+            if st.button("Importar y revisar", width="stretch",
+                         key="btn_importar_ruta"):
+                importadas, olvidadas = \
+                    importar_rutas.parsear_ruta_completa(texto_ruta)
+                no_reconocidas = olvidadas
+                if importadas:
+                    st.session_state["ruta_imp_tiendas"] = importadas
+                    st.session_state["ruta_imp_uid"] = elegido["id"]
+                    st.session_state["ruta_imp_olvidadas"] = olvidadas
+                    st.session_state["ruta_imp_version"] = (
+                        st.session_state.get("ruta_imp_version", 0) + 1)
+                    st.success(f"{len(importadas)} tiendas importadas: "
+                               "revisa la cuadrícula y después guarda.")
+                else:
+                    st.error("No se reconoció ninguna tienda en el texto "
+                             "pegado. Revisa el mensaje o carga la ruta a "
+                             "mano.")
+            if no_reconocidas:
+                st.warning(
+                    "Estas líneas no se pudieron interpretar y quedaron "
+                    "fuera de la ruta:\n\n"
+                    + "\n".join(f"- {linea}" for linea in no_reconocidas))
+            detalle = (db.obtener_ruta_del_dia(elegido["id"], hoy)
+                       or {}).get("tiendas_detalle") or []
+            if st.session_state.get("ruta_imp_uid") != elegido["id"]:
+                # Lo importado era de otro merchandiser: no se mezcla.
+                for clave in ("ruta_imp_tiendas", "ruta_imp_uid",
+                              "ruta_imp_olvidadas"):
+                    st.session_state.pop(clave, None)
+            elif st.session_state.get("ruta_imp_tiendas"):
+                # Precargado del texto pegado, todavía sin guardar.
+                detalle = st.session_state["ruta_imp_tiendas"]
+            if not detalle:
+                detalle = [{"numero": "", "direccion": "", "accion": "",
+                            "contacto": ""}]
+            df_ruta = pd.DataFrame(detalle, columns=[
+                "numero", "direccion", "accion", "contacto"]).rename(
+                columns={"numero": "Número", "direccion": "Dirección",
+                         "accion": "Acción a tomar",
+                         "contacto": "Contacto (si hay)"})
+            st.caption("Edita la cuadrícula: agrega filas con el botón de "
+                       "abajo o elimina con la papelera de cada fila.")
+            # La versión en la clave del editor fuerza una cuadrícula
+            # nueva cuando cambia la base (importación o guardado).
+            version_editor = st.session_state.get("ruta_imp_version", 0)
+            editado = st.data_editor(df_ruta, num_rows="dynamic",
+                                     width="stretch",
+                                     key=f"editor_rutas_{version_editor}")
+            if st.button("Guardar ruta del día", width="stretch"):
+                filas = editado.rename(columns={
+                    "Número": "numero", "Dirección": "direccion",
+                    "Acción a tomar": "accion",
+                    "Contacto (si hay)": "contacto"}).to_dict("records")
+                tiendas = [{"numero": str(f["numero"] or "").strip(),
+                            "direccion": str(f["direccion"] or "").strip(),
+                            "accion": str(f["accion"] or "").strip(),
+                            "contacto": str(f["contacto"] or "").strip()}
+                           for f in filas]
+                tiendas = [t for t in tiendas
+                           if t["direccion"] or t["numero"]]
+                if not tiendas:
+                    st.error("Agrega al menos una tienda con dirección "
+                             "o número.")
+                else:
+                    db.asignar_ruta_estructurada(
+                        elegido["id"], hoy, tiendas, admin_id=yo["id"])
+                    for clave in ("ruta_imp_tiendas", "ruta_imp_uid",
+                                  "ruta_imp_olvidadas"):
+                        st.session_state.pop(clave, None)
+                    st.session_state["ruta_imp_version"] = version_editor + 1
+                    st.success(f"Ruta de {elegido['nombre']} guardada "
+                               f"para hoy ({len(tiendas)} tiendas).")
+                    st.rerun()
+        else:
+            st.info("No hay merchandisers todavía.")
+
+    # ------------------------------------------------------ usuarios
+    with pestaña2:
+        st.subheader("Usuarios")
+        with st.expander("Ver lista de usuarios"):
+            st.dataframe(pd.DataFrame(usuarios))
+        with st.form("nuevo_usuario"):
+            st.subheader("Crear usuario")
+            nombre = st.text_input("Nombre completo")
+            usuario = st.text_input("Usuario (login)")
+            rol = st.selectbox("Rol", ["Merchandiser", "Admin"])
+            password = st.text_input("Contraseña", type="password")
+            if st.form_submit_button("Crear", type="primary"):
+                if not (nombre and usuario and password):
+                    st.error("Nombre, usuario y contraseña son "
+                             "obligatorios.")
+                elif len(password) < 8:
+                    st.error("La contraseña debe tener al menos 8 "
+                             "caracteres.")
+                else:
+                    try:
+                        db.crear_usuario(nombre, usuario, rol, password)
+                    except sqlite3.IntegrityError:
+                        st.error(f"El usuario '{usuario}' ya existe. "
+                                 "Elige otro login.")
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.success(f"Usuario '{usuario}' creado.")
+                        st.rerun()
+        with st.expander("Activar / desactivar un usuario"):
+            if not usuarios:
+                st.info("Todavía no hay usuarios registrados.")
+            else:
+                sel_usr = st.selectbox(
+                    "Usuario",
+                    usuarios,
+                    format_func=lambda u: (
+                        f"{u['nombre']} · {u['usuario']} · "
+                        f"{'ACTIVO' if u['activo'] else 'INACTIVO'}"),
+                    key="sel_usuario_estado")
+                activo_ahora = bool(sel_usr["activo"])
+                st.caption(
+                    f"Rol: **{sel_usr['rol']}** · Estado actual: "
+                    f"**{'activo' if activo_ahora else 'inactivo'}**")
+                accion = "Desactivar" if activo_ahora else "Activar"
+                if sel_usr["id"] == yo["id"]:
+                    st.warning("No puedes cambiar el estado de tu propia "
+                               "cuenta. Pídeselo a otro administrador.")
+                elif st.button(f"{accion} a {sel_usr['nombre']}"):
+                    db.set_activo(sel_usr["id"], not activo_ahora)
+                    st.success(
+                        f"{sel_usr['nombre']} quedó "
+                        f"{'inactivo' if activo_ahora else 'activo'}.")
+                    st.rerun()
+
+    # --------------------------------------------------- incidencias
+    with pestaña3:
+        incs = db.listar_incidencias(fecha=hoy)
+        if incs:
+            st.subheader(f"Incidencias de hoy ({len(incs)})")
+            with st.expander("Ver lista de incidencias"):
+                st.dataframe(pd.DataFrame(incs))
+            with st.expander("Resolver / reabrir una incidencia"):
+                iid = st.number_input("ID de incidencia",
+                                      min_value=1, step=1)
+                if st.button("Cambiar estado"):
+                    objetivo = next(
+                        (i for i in incs if i["id"] == int(iid)), None)
+                    if objetivo is None:
+                        st.error(f"No hay una incidencia con ID "
+                                 f"{int(iid)} hoy.")
+                    else:
+                        nuevo = not objetivo["resuelta"]
+                        db.resolver_incidencia(int(iid), nuevo)
+                        st.success("Incidencia reabierta."
+                                   if objetivo["resuelta"]
+                                   else "Incidencia marcada como resuelta.")
+                        st.rerun()
+            fotos = [i for i in incs if i["foto"]]
+            if fotos:
+                with st.expander("Fotos de incidencias", expanded=True):
+                    columnas = st.columns(min(3, len(fotos)))
+                    for col, i in zip(columnas, fotos):
+                        p = imagenes.ruta_absoluta(i["foto"])
+                        if p is not None and p.exists():
+                            col.image(str(p),
+                                      caption=f"{i['sku']} — {i['tipo']} "
+                                              f"({i['tienda']})",
+                                      width="stretch")
+                        else:
+                            col.warning(f"Foto no encontrada: {i['foto']}")
+            else:
+                st.info("Las incidencias de hoy no tienen fotos.")
+        else:
+            st.info("Sin incidencias hoy.")
+
+    # ----------------------------------------------------- reportes
+    with pestaña4:
+        st.subheader("Reportes PDF")
+        if merchs:
+            m = st.selectbox("Merchandiser (reporte)", merchs,
+                             format_func=lambda u: u["nombre"], key="rep")
+            modo = st.radio("Tipo de reporte", ["Un día", "Por período"],
+                            horizontal=True, key="modo_reporte")
+            hoy_dt = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
+            if modo == "Un día":
+                fecha_sel = st.date_input(
+                    "Fecha del reporte (hoy o días anteriores)",
+                    value=hoy_dt, max_value=hoy_dt)
+                bloque_reporte(m["id"], fecha_sel.strftime("%Y-%m-%d"))
+            else:
+                desde, hasta = selector_periodo("admin")
+                bloque_periodo(m["id"], desde, hasta, clave="admin")
+        else:
+            st.info("No hay merchandisers para generar reportes.")
+
+    with pestaña5:
+        st.subheader("📍 Ubicaciones y asistencia de hoy")
+        st.caption("El GPS registra clock in/out y visitas. Informa a tu "
+                   "equipo que la ubicación se registra con fines de "
+                   "supervisión de rutas (cumple la normativa local de "
+                   "privacidad laboral).")
+        marcajes = db.listar_marcajes(hoy)
+        if not marcajes:
+            st.info("Todavía no hay marcajes ni ubicaciones hoy.")
+        else:
+            df = pd.DataFrame(marcajes)
+            puntos = df.dropna(subset=["lat", "lon"]).rename(
+                columns={"lat": "latitude", "lon": "longitude"})
+            if not puntos.empty:
+                st.map(puntos[["latitude", "longitude"]], size=10)
+            st.dataframe(df[["momento", "nombre", "tipo", "lat", "lon"]])
+            st.subheader("Horas trabajadas hoy")
+            cols = st.columns(min(3, len(merchs) or 1))
+            for col, u in zip(cols, merchs):
+                horas = db.horas_trabajadas(u["id"], hoy) / 60.0
+                col.metric(u["nombre"], f"{horas:.2f} h")
+
+
+# ----------------------------------------------------- merchandiser
+def vista_merch(yo: dict) -> None:
+    st.title(f"Hola, {yo['nombre']}")
+    hoy = db.hoy()
+    ruta = db.obtener_ruta_del_dia(yo["id"], hoy)
+
+    # ---------------- Clock in / Clock out con GPS ----------------
+    st.subheader("⏰ Asistencia de hoy")
+    estado = db.estado_actual(yo["id"])
+    if estado == "in":
+        st.success("Estás DENTRO (clock in registrado).")
+    else:
+        st.info("Estás FUERA (sin clock in activo).")
+    coords = _coordenadas()
+    c_in, c_out = st.columns(2)
+    if c_in.button("⏰ Clock in", width="stretch"):
+        if not coords:
+            st.error("El GPS es obligatorio para el clock in: toca el "
+                     "botón de ubicación y concede el permiso.")
+        else:
+            db.registrar_marcaje(yo["id"], "in", coords[0], coords[1])
+            st.success("Clock in registrado con GPS.")
+            st.rerun()
+    if c_out.button("⏱ Clock out", width="stretch"):
+        if not coords:
+            st.error("El GPS es obligatorio para el clock out: toca el "
+                     "botón de ubicación y concede el permiso.")
+        else:
+            db.registrar_marcaje(yo["id"], "out", coords[0], coords[1])
+            st.success("Clock out registrado con GPS.")
+            st.rerun()
+    marcajes_hoy = [m for m in db.listar_marcajes(hoy)
+                    if m["usuario_id"] == yo["id"]]
+    if marcajes_hoy:
+        with st.expander("Mis marcajes de hoy"):
+            st.dataframe(pd.DataFrame([
+                {"Momento": m["momento"][11:16], "Tipo": m["tipo"],
+                 "Lat": m["lat"], "Lon": m["lon"]}
+                for m in marcajes_hoy]))
+        st.metric("Horas trabajadas hoy",
+                  f"{db.horas_trabajadas(yo['id'], hoy) / 60.0:.2f} h")
+
+    st.divider()
+
+    if ruta is None:
+        st.warning("Aún no tienes ruta asignada para hoy.")
+    else:
+        detalle = ruta.get("tiendas_detalle") or []
+        st.subheader(f"Tu ruta de hoy ({len(ruta['tiendas'])} tiendas)")
+        if detalle:
+            for t in detalle:
+                titulo = t["direccion"] or t["numero"] or "Tienda"
+                with st.expander(f"🏪 {titulo}"):
+                    if t["numero"]:
+                        st.write(f"**Número de tienda:** {t['numero']}")
+                    if t["direccion"]:
+                        st.write(f"**Dirección:** {t['direccion']}")
+                    if t["accion"]:
+                        st.write(f"**Acción a tomar:** {t['accion']}")
+                    if t["contacto"]:
+                        st.write(f"**Contacto:** {t['contacto']}")
+        else:
+            for t in ruta["tiendas"]:
+                st.write(f"• {t}")
+
+        st.subheader("Registrar visita")
+        with st.form("visita"):
+            tienda = st.selectbox("Tienda", ruta["tiendas"])
+            c1, c2 = st.columns(2)
+            hora_inicio = c1.text_input("Hora de inicio (HH:MM)", "09:00")
+            hora_fin = c2.text_input("Hora de fin (HH:MM)", "10:30")
+            tipo = st.selectbox("Tipo de visita",
+                                ["Regular", "Auditoría", "Surtido",
+                                 "Promoción"])
+            notas = st.text_area("Notas")
+            if st.form_submit_button("Guardar visita", type="primary"):
+                if not (_validar_hora(hora_inicio)
+                        and _validar_hora(hora_fin)):
+                    st.error("Horas inválidas: usa el formato HH:MM "
+                             "(por ejemplo 09:00).")
+                elif db.minutos_visita({"hora_inicio": hora_inicio,
+                                        "hora_fin": hora_fin}) <= 0:
+                    st.error("La hora de fin debe ser distinta a la "
+                             "de inicio.")
+                else:
+                    lat, lon = coords if coords else (None, None)
+                    db.registrar_visita(ruta["id"], tienda,
+                                        hora_inicio.strip(),
+                                        hora_fin.strip(), tipo, notas,
+                                        lat, lon)
+                    st.success(f"Visita a '{tienda}' registrada"
+                               f"{' con GPS' if lat else ''}.")
+                    st.rerun()
+
+        visitas = db.listar_visitas(ruta["id"])
+        if visitas:
+            st.subheader(f"Visitas de hoy ({len(visitas)})")
+            with st.expander("Ver tabla de visitas", expanded=True):
+                st.dataframe(pd.DataFrame([
+                    {"Tienda": v["tienda"],
+                     "Inicio": v["hora_inicio"],
+                     "Fin": v["hora_fin"],
+                     "Minutos": db.minutos_visita(v),
+                     "Tipo": v["tipo"]} for v in visitas]))
+
+            # --- Registrar incidencia (SIN st.form: los uploaders de
+            # fotos no están permitidos dentro de forms en Streamlit)
+            st.subheader("Registrar incidencia (con foto)")
+            visita = st.selectbox("Visita", visitas,
+                                  format_func=lambda v: v["tienda"])
+            tipo = st.selectbox("Tipo de incidencia",
+                                ["Dañada", "Movida", "Faltante",
+                                 "Vencida", "Otra"])
+            sku = st.text_input("SKU")
+            cantidad = st.number_input("Cantidad", min_value=1,
+                                       step=1, value=1)
+            descripcion = st.text_input("Descripción")
+            foto_camara = st.camera_input("📷 Tomar foto")
+            foto_archivo = st.file_uploader(
+                "O sube una foto (JPG/PNG)", type=["jpg", "jpeg", "png"])
+            if st.button("Registrar incidencia", type="primary"):
+                if not sku.strip():
+                    st.error("Escribe el SKU del producto.")
+                else:
+                    foto = foto_camara if foto_camara is not None \
+                        else foto_archivo
+                    rel = None
+                    if foto is not None:
+                        try:
+                            rel = imagenes.guardar_foto(foto.getvalue(),
+                                                        "incidencias")
+                        except Exception as exc:
+                            st.error(f"No se pudo guardar la foto: {exc}. "
+                                     "La incidencia NO se registró.")
+                            rel = None
+                    if foto is None or rel is not None:
+                        try:
+                            db.crear_incidencia(visita["id"], tipo, sku,
+                                                int(cantidad), descripcion,
+                                                rel)
+                        except Exception as exc:
+                            st.error(f"No se pudo registrar la incidencia: "
+                                     f"{exc}")
+                        else:
+                            st.success("Incidencia registrada.")
+                            st.rerun()
+
+            # --- Adjuntar foto a una incidencia existente
+            incs = []
+            for v in visitas:
+                incs.extend(db.listar_incidencias_de_visita(v["id"]))
+            if incs:
+                st.subheader("Adjuntar foto a una incidencia existente")
+                inc = st.selectbox(
+                    "Incidencia", incs,
+                    format_func=lambda i: f"{i['sku']} — {i['tipo']}")
+                foto_extra = st.camera_input("📷 Foto para esta incidencia",
+                                             key="cam_extra")
+                foto_archivo_extra = st.file_uploader(
+                    "O sube el archivo", type=["jpg", "jpeg", "png"],
+                    key="up_extra")
+                if st.button("Adjuntar foto"):
+                    foto = foto_extra if foto_extra is not None \
+                        else foto_archivo_extra
+                    if foto is None:
+                        st.error("Toma o sube una foto primero.")
+                    else:
+                        try:
+                            rel = imagenes.guardar_foto(foto.getvalue(),
+                                                        "incidencias")
+                            db.actualizar_foto_incidencia(inc["id"], rel)
+                        except Exception as exc:
+                            st.error(f"No se pudo adjuntar la foto: {exc}")
+                        else:
+                            st.success("Foto adjuntada.")
+                            st.rerun()
+
+                # Galería de fotos propias del día
+                st.subheader("Fotos de hoy")
+                fotos = [i for i in incs if i["foto"]]
+                if fotos:
+                    with st.expander(f"Ver galería ({len(fotos)} fotos)",
+                                     expanded=True):
+                        columnas = st.columns(min(3, len(fotos)))
+                        for col, i in zip(columnas, fotos):
+                            p = imagenes.ruta_absoluta(i["foto"])
+                            if p is not None and p.exists():
+                                col.image(str(p),
+                                          caption=f"{i['sku']} — {i['tipo']}",
+                                          width="stretch")
+                            else:
+                                col.warning(f"Foto no encontrada: {i['foto']}")
+                else:
+                    st.info("Todavía no hay fotos del día.")
+        else:
+            st.info("Para adjuntar fotos, primero registra una visita "
+                    "arriba. Las fotos van dentro de las incidencias.")
+
+        st.subheader("Tu reporte y tus tiempos")
+        modo_mio = st.radio("Qué querés ver", ["Por período", "Solo hoy"],
+                            horizontal=True, key="modo_mio")
+        if modo_mio == "Solo hoy":
+            bloque_reporte(yo["id"], hoy)
+        else:
+            desde_m, hasta_m = selector_periodo("mio")
+            bloque_periodo(yo["id"], desde_m, hasta_m, clave="mio")
+
+    if st.button("Cerrar sesión"):
+        del st.session_state["usuario"]
+        st.rerun()
+
+
+def _sembrar_admin_inicial() -> None:
+    """Crea el administrador inicial cuando la base arranca vacía.
+
+    En un despliegue nuevo (servidor sin archivo de base) las tablas se
+    crean solas al primer acceso, pero no hay ningún usuario: nadie podría
+    entrar. Si la base está vacía y existe MERCH_ADMIN_PASSWORD —por
+    variable de entorno o por los secretos de Streamlit—, se siembra el
+    admin. Sin esa clave no hace nada: nunca se inventa una contraseña.
+    """
+    try:
+        if db.listar_usuarios():
+            return
+        clave = os.environ.get("MERCH_ADMIN_PASSWORD")
+        if not clave:
+            try:
+                clave = st.secrets.get("MERCH_ADMIN_PASSWORD")
+            except Exception:
+                clave = None
+        if clave:
+            db.init_db(clave)
+    except Exception:
+        # Si falla el sembrado, la app debe seguir mostrando el login.
+        pass
+
+
+# -------------------------------------------------------------- main
+def main() -> None:
+    _sembrar_admin_inicial()
+    with st.sidebar:
+        st.toggle("🌙 Modo oscuro", key="oscuro",
+                  help="Cambia la apariencia a colores oscuros.")
+        st.caption("📱 Optimizado para celulares y tablets")
+    _inyectar_estilos()
+    if "usuario" not in st.session_state:
+        iniciar_sesion()
+        return
+    yo = st.session_state["usuario"]
+    if yo["rol"].lower() == "admin":
+        vista_admin(yo)
+    else:
+        vista_merch(yo)
+
+
+main()
