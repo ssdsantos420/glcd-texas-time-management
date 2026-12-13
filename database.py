@@ -287,7 +287,22 @@ class _ConexionPostgres:
         esquema = _esquema_temporal()
         if esquema:
             opciones["options"] = "-c search_path=" + esquema
-        self._con = psycopg.connect(url, row_factory=dict_row, **opciones)
+        # Con el pooler de transacciones (puerto 6543) no se pueden usar
+        # sentencias preparadas: hay que decírselo a psycopg.
+        if ":6543" in url:
+            opciones["prepare_threshold"] = None
+        opciones.setdefault("connect_timeout", 15)
+        # Reintento corto: el pooler de Supabase corta conexiones cuando hay
+        # mucha concurrencia o la red parpadea. Un fallo transitorio no debe
+        # mostrarse como pantalla de error.
+        for intento in range(1, 4):
+            try:
+                self._con = psycopg.connect(url, row_factory=dict_row, **opciones)
+                break
+            except psycopg.OperationalError:
+                if intento == 3:
+                    raise
+                time.sleep(0.4 * intento)
         if esquema:
             # Red de seguridad: si el search_path no quedó aplicado, las
             # tablas se crearían en el esquema real. Mejor fallar.

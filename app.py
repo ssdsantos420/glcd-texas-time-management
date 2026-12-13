@@ -1322,6 +1322,40 @@ def bloque_mi_cuenta(yo: dict) -> None:
                             st.success("Contraseña cambiada. Anotala.")
 
 
+def _es_error_de_conexion(exc: Exception) -> bool:
+    """¿Falla la base, o es un error de la app?"""
+    nombre = type(exc).__name__
+    texto = str(exc).lower()
+    return (nombre in ("OperationalError", "InterfaceError",
+                       "ConnectionError", "TimeoutError")
+            or "connection" in texto or "timeout" in texto
+            or "server closed" in texto or "terminating" in texto)
+
+
+def _vista_con_rescate(yo: dict) -> None:
+    """Dibuja la vista del usuario y, si la base no responde, avisa sin romper.
+
+    La app pasa por una base remota: la red puede fallar. Antes eso mostraba
+    una pantalla de error roja y parecía que la app se rompió. Ahora se dice
+    qué pasa y se ofrece reintentar, sin perder la sesión.
+    """
+    try:
+        if yo["rol"].lower() == "admin":
+            vista_admin(yo)
+        else:
+            vista_merch(yo)
+    except Exception as exc:
+        if not _es_error_de_conexion(exc):
+            raise
+        st.warning("Se perdió la conexión con la base de datos. "
+                   "Esto es de red, no se perdió nada de lo que registraste.")
+        st.caption(f"Detalle técnico: {type(exc).__name__}")
+        if st.button("Reintentar", type="primary"):
+            st.rerun()
+        st.info("Si sigue igual, revisá la conexión a internet del teléfono. "
+                "Los datos que ya estaban guardados siguen en la base.")
+
+
 def main() -> None:
     _sembrar_admin_inicial()
     with st.sidebar:
@@ -1334,10 +1368,7 @@ def main() -> None:
         return
     yo = st.session_state["usuario"]
     bloque_mi_cuenta(yo)
-    if yo["rol"].lower() == "admin":
-        vista_admin(yo)
-    else:
-        vista_merch(yo)
+    _vista_con_rescate(yo)
 
 
 main()
