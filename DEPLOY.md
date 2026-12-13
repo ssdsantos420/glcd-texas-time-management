@@ -156,10 +156,14 @@ todo esto **sobrevive** a los reinicios:
 - La laptop y el teléfono ven **los mismos datos** (la laptop también
   usa Supabase cuando tiene `DATABASE_URL` en su `.env.local`).
 
+Los **comprobantes de entrega** ya no son un problema: desde el bloque 2
+se guardan **dentro de la base** (columna binaria), así que viajan con
+los datos y entran en el respaldo.
+
 Lo único que sigue viviendo en el disco temporal del servidor son **las
-fotos** que se suben con las incidencias (`media/`): después de un
-reinicio la incidencia sigue en la base pero la foto ya no se puede
-abrir (el reporte la omite, no rompe).
+fotos de las incidencias** (`media/`): después de un reinicio la
+incidencia sigue en la base pero la foto ya no se puede abrir (el
+reporte la omite, no rompe).
 
 ### Si NO pusiste `DATABASE_URL`
 

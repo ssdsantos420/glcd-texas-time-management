@@ -389,7 +389,12 @@ def _conexion():
     """
     url = _url_postgres()
     if url:
-        clave = (url, _esquema_temporal())
+        # El hash del esquema entra en la clave: si una versión nueva de
+        # la app agrega una tabla (bloque 2, bloque 3…), el DDL se vuelve
+        # a correr una vez por proceso y la tabla se crea sola. Sin esto,
+        # un proceso que ya había verificado el esquema nunca crearía las
+        # tablas nuevas.
+        clave = (url, _esquema_temporal(), hash(_ESQUEMA_POSTGRES))
         con = _ConexionPostgres(url, clave)
         if clave not in _ESQUEMA_VERIFICADO:
             try:
