@@ -15,8 +15,25 @@ import importar_rutas
 from pdf_report import (generar_reporte_dia, generar_reporte_periodo,
                         resumen_periodo)
 
+def _icono_de_pagina():
+    """Ícono propio si existe el archivo; si no, el emoji de siempre.
+
+    Nunca debe tumbar el arranque: si el archivo falta o no se puede leer,
+    la app tiene que abrir igual.
+    """
+    try:
+        from pathlib import Path as _P
+        from PIL import Image as _Img
+        ruta = _P(__file__).resolve().with_name("static") / "icon-192.png"
+        if ruta.exists():
+            return _Img.open(ruta)
+    except Exception:
+        pass
+    return "🏪"
+
+
 st.set_page_config(page_title="GLCD TEXAS TIME MANAGEMENT",
-                   page_icon="static/icon-192.png", layout="wide")
+                   page_icon=_icono_de_pagina(), layout="wide")
 
 # Lo que convierte la web en una app instalable en el teléfono: el manifiesto
 # le dice al navegador el nombre, el ícono y que abra sin barra de direcciones.
@@ -30,7 +47,10 @@ PWA_ETIQUETAS = """
 <meta name="apple-mobile-web-app-title" content="GLCD Texas">
 <meta name="mobile-web-app-capable" content="yes">
 """
-st.markdown(PWA_ETIQUETAS, unsafe_allow_html=True)
+try:
+    st.markdown(PWA_ETIQUETAS, unsafe_allow_html=True)
+except Exception:
+    pass
 
 CSS_MOVIL = """
 <style>
