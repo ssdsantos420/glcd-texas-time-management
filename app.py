@@ -472,8 +472,12 @@ def _cartel_de_base() -> None:
         st.caption(f"Base: **compartida (Supabase)** · "
                    f"{len(usuarios)} usuario(s) cargados")
     else:
-        st.caption("Base: **temporal del servidor** · los datos se borran al "
-                   "redesplegar · falta configurar la conexión compartida")
+        # Alarma, no nota al pie: si la app vuelve a la base temporal, todo lo
+        # que se registre se pierde al redesplegar. Hay que verlo.
+        st.error("⚠ Esta app está usando la base **temporal del servidor**. "
+                 "Todo lo que se registre acá se borra cuando la app se "
+                 "redespliega. Falta configurar `DATABASE_URL` en los "
+                 "Secretos de Streamlit para volver a la base compartida.")
 
 
 def iniciar_sesion() -> None:
