@@ -455,6 +455,27 @@ def _coordenadas() -> tuple:
 
 
 
+def _cartel_de_base() -> None:
+    """Dice en el login contra qué base está hablando la app.
+
+    Existe por un dolor real: la laptop y la nube pueden estar usando bases
+    distintas, y entonces las contraseñas no coinciden y parece que la clave
+    está mal. Con esto se ve de un vistazo qué base es y cuántos usuarios hay.
+    """
+    try:
+        con_postgres = db.hay_postgres()
+        usuarios = db.listar_usuarios()
+    except Exception:
+        st.caption("Base de datos: no responde ahora mismo.")
+        return
+    if con_postgres:
+        st.caption(f"Base: **compartida (Supabase)** · "
+                   f"{len(usuarios)} usuario(s) cargados")
+    else:
+        st.caption("Base: **temporal del servidor** · los datos se borran al "
+                   "redesplegar · falta configurar la conexión compartida")
+
+
 def iniciar_sesion() -> None:
     st.markdown(
         '<div class="marca-login">'
@@ -474,6 +495,7 @@ def iniciar_sesion() -> None:
     )
     # Diagnóstico visible: sin usuarios nadie puede entrar y el error de
     # "contraseña incorrecta" no explica nada. Se dice qué falta.
+    _cartel_de_base()
     try:
         hay_usuarios = bool(db.listar_usuarios())
     except Exception:
