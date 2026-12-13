@@ -20,9 +20,10 @@ def _hora_corta(momento: str | None) -> str:
 
 def _bloque_jornada(pdf: FPDF, merch_id: int, fecha: str) -> None:
     """Jornada del día según los marcajes de clock in/out (con GPS)."""
-    filas = db._conexion().execute(
-        "SELECT tipo, momento FROM marcajes WHERE usuario_id=? AND fecha=? "
-        "ORDER BY momento", (merch_id, fecha)).fetchall()
+    with db._conexion() as con:
+        filas = con.execute(
+            "SELECT tipo, momento FROM marcajes WHERE usuario_id=? AND "
+            "fecha=? ORDER BY momento", (merch_id, fecha)).fetchall()
     entradas = [f["momento"] for f in filas if f["tipo"] == "in"]
     salidas = [f["momento"] for f in filas if f["tipo"] == "out"]
     minutos = db.horas_trabajadas(merch_id, fecha)
@@ -67,9 +68,10 @@ def resumen_periodo(merch_id: int, desde: str, hasta: str) -> list[dict]:
     fecha = ini
     while fecha <= fin:
         f = fecha.isoformat()
-        marc = db._conexion().execute(
-            "SELECT tipo, momento FROM marcajes WHERE usuario_id=? AND "
-            "fecha=? ORDER BY momento", (merch_id, f)).fetchall()
+        with db._conexion() as con:
+            marc = con.execute(
+                "SELECT tipo, momento FROM marcajes WHERE usuario_id=? AND "
+                "fecha=? ORDER BY momento", (merch_id, f)).fetchall()
         ruta = db.obtener_ruta_del_dia(merch_id, f)
         visitas = db.listar_visitas(ruta["id"]) if ruta else []
         entradas = [m["momento"] for m in marc if m["tipo"] == "in"]
@@ -115,8 +117,9 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
 
     Incluye totales del período y el detalle de visitas de cada día.
     """
-    usuario = db._conexion().execute(
-        "SELECT * FROM usuarios WHERE id=?", (merch_id,)).fetchone()
+    with db._conexion() as con:
+        usuario = con.execute(
+            "SELECT * FROM usuarios WHERE id=?", (merch_id,)).fetchone()
     if usuario is None:
         usuario = {"nombre": "Desconocido", "usuario": "?"}
     filas = resumen_periodo(merch_id, desde, hasta)
@@ -185,8 +188,9 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
 
 
 def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
-    usuario = db._conexion().execute(
-        "SELECT * FROM usuarios WHERE id=?", (merch_id,)).fetchone()
+    with db._conexion() as con:
+        usuario = con.execute(
+            "SELECT * FROM usuarios WHERE id=?", (merch_id,)).fetchone()
     if usuario is None:
         usuario = {"nombre": "Desconocido", "usuario": "?"}
     ruta = db.obtener_ruta_del_dia(merch_id, fecha)

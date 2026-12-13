@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 from datetime import datetime, timedelta
 
 from fechas import ATAJOS, calcular_rango
@@ -553,6 +552,31 @@ def selector_periodo(clave: str):
 
 
 # ------------------------------------------------------------ admin
+def capturar_foto(etiqueta: str, clave: str):
+    """Devuelve el archivo de foto elegido, sin dejar la cámara abierta.
+
+    En el teléfono conviene la cámara nativa: se abre desde el selector de
+    archivos, toma la foto y se cierra sola. La cámara dentro de la página
+    deja el lente encendido mientras el widget está visible, así que queda
+    como opción explícita y no como camino por defecto.
+    """
+    modo = st.radio(
+        etiqueta,
+        ["Cámara del teléfono", "Cámara en pantalla"],
+        horizontal=True,
+        key=f"modo_{clave}",
+        label_visibility="collapsed",
+    )
+    if modo == "Cámara en pantalla":
+        st.caption("La cámara queda encendida mientras este recuadro esté "
+                   "visible. Al guardar, la pantalla se reinicia y se apaga.")
+        return st.camera_input("Tomar foto", key=f"cam_{clave}")
+    return st.file_uploader(
+        etiqueta, type=["jpg", "jpeg", "png"], key=f"up_{clave}",
+        help="Abre la cámara o la galería del teléfono. La cámara se cierra "
+             "sola al terminar la foto.")
+
+
 def _validar_hora(texto: str) -> bool:
     """True si `texto` es una hora válida con formato HH:MM."""
     try:
@@ -734,7 +758,7 @@ def vista_admin(yo: dict) -> None:
                 else:
                     try:
                         db.crear_usuario(nombre, usuario, rol, password)
-                    except sqlite3.IntegrityError:
+                    except db.ErrorIntegridad:
                         st.error(f"El usuario '{usuario}' ya existe. "
                                  "Elige otro login.")
                     except ValueError as exc:
@@ -969,15 +993,11 @@ def vista_merch(yo: dict) -> None:
             cantidad = st.number_input("Cantidad", min_value=1,
                                        step=1, value=1)
             descripcion = st.text_input("Descripción")
-            foto_camara = st.camera_input("📷 Tomar foto")
-            foto_archivo = st.file_uploader(
-                "O sube una foto (JPG/PNG)", type=["jpg", "jpeg", "png"])
+            foto = capturar_foto("Foto de la incidencia", "inc_nueva")
             if st.button("Registrar incidencia", type="primary"):
                 if not sku.strip():
                     st.error("Escribe el SKU del producto.")
                 else:
-                    foto = foto_camara if foto_camara is not None \
-                        else foto_archivo
                     rel = None
                     if foto is not None:
                         try:
@@ -1008,14 +1028,8 @@ def vista_merch(yo: dict) -> None:
                 inc = st.selectbox(
                     "Incidencia", incs,
                     format_func=lambda i: f"{i['sku']} — {i['tipo']}")
-                foto_extra = st.camera_input("📷 Foto para esta incidencia",
-                                             key="cam_extra")
-                foto_archivo_extra = st.file_uploader(
-                    "O sube el archivo", type=["jpg", "jpeg", "png"],
-                    key="up_extra")
+                foto = capturar_foto("Foto para esta incidencia", "inc_extra")
                 if st.button("Adjuntar foto"):
-                    foto = foto_extra if foto_extra is not None \
-                        else foto_archivo_extra
                     if foto is None:
                         st.error("Toma o sube una foto primero.")
                     else:

@@ -11,8 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import secrets as _secrets
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,6 +26,8 @@ DB_PATH = Path(os.environ.get("MERCH_DB_PATH",
                               BASE_DIR / "data" / "merchandising.db"))
 MEDIA_DIR = Path(os.environ.get("MERCH_MEDIA_DIR",
                                 BASE_DIR / "media"))
+# Credenciales locales (no versionado): DATABASE_URL=postgres://…
+ENV_FILE = Path(os.environ.get("MERCH_ENV_FILE", BASE_DIR / ".env.local"))
 
 
 def _tz() -> ZoneInfo:
@@ -37,9 +42,362 @@ def hoy() -> str:
     return ahora().strftime("%Y-%m-%d")
 
 
-def _conexion() -> sqlite3.Connection:
+# ================================================== conexión (2 motores)
+# La app funciona con Postgres (si hay DATABASE_URL) o con SQLite (por
+# defecto, como siempre). El resto del archivo está escrito para sqlite3:
+# las clases de abajo traducen, así la lógica de negocio no se toca.
+
+class ErrorIntegridad(Exception):
+    """Error de integridad de datos (duplicado, clave foránea rota…).
+
+    Es la excepción común del proyecto: SQLite y Postgres la levantan
+    igual, así `crear_usuario` y la app no dependen del motor.
+    """
+
+
+def _parsear_archivo_env(ruta: Path) -> dict:
+    """Lee un .env local (CLAVE=valor). Nunca imprime ni loguea valores."""
+    datos = {}
+    try:
+        texto = ruta.read_text(encoding="utf-8")
+    except OSError:
+        return datos
+    for linea in texto.splitlines():
+        linea = linea.strip()
+        if not linea or linea.startswith("#") or "=" not in linea:
+            continue
+        clave, valor = linea.split("=", 1)
+        datos[clave.strip()] = valor.strip().strip('"').strip("'")
+    return datos
+
+
+def _desde_secrets(nombre: str):
+    """Lee un secreto de Streamlit (Community Cloud), si hay runtime."""
+    try:
+        import streamlit as st
+        return st.secrets.get(nombre)
+    except Exception:
+        return None
+
+
+def _url_postgres():
+    """URL de Postgres si está configurada; None si hay que usar SQLite.
+
+    Orden: variable de entorno DATABASE_URL, archivo .env.local (no
+    versionado) y secretos de Streamlit. ``MERCH_FORZAR_SQLITE=1`` fuerza
+    SQLite: lo usan smoke_test.py y la suite para no tocar por accidente
+    la base compartida.
+    """
+    if os.environ.get("MERCH_FORZAR_SQLITE", "").strip().lower() in (
+            "1", "true", "si", "sí", "yes"):
+        return None
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    if url:
+        return url
+    url = (_parsear_archivo_env(ENV_FILE).get("DATABASE_URL") or "").strip()
+    if url:
+        return url
+    url = (_desde_secrets("DATABASE_URL") or "").strip()
+    return url or None
+
+
+def hay_postgres() -> bool:
+    """True si esta instancia está usando Postgres."""
+    return _url_postgres() is not None
+
+
+def _esquema_temporal():
+    """Esquema Postgres alternativo (lo usa la suite, no la app)."""
+    return (os.environ.get("MERCH_PG_SCHEMA") or "").strip() or None
+
+
+class _ConexionSQLite(sqlite3.Connection):
+    """sqlite3.Connection que unifica los errores de integridad."""
+
+    def execute(self, sql, parametros=()):
+        try:
+            return super().execute(sql, parametros)
+        except sqlite3.IntegrityError as exc:
+            raise ErrorIntegridad(str(exc)) from exc
+
+    def executescript(self, sql):
+        try:
+            return super().executescript(sql)
+        except sqlite3.IntegrityError as exc:
+            raise ErrorIntegridad(str(exc)) from exc
+
+
+_RE_INSERT = re.compile(r"^\s*INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)",
+                        re.IGNORECASE)
+_RE_RETURNING = re.compile(r"\bRETURNING\b", re.IGNORECASE)
+# Tablas cuyo id es la clave que necesita lastrowid (intentos_login no).
+_TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
+                            "marcajes", "tiendas"})
+
+
+def _sentencias(guion: str):
+    """Parte un guion SQL en sentencias sueltas, sin comentarios."""
+    for trozo in guion.split(";"):
+        limpio = "\n".join(
+            linea for linea in trozo.splitlines()
+            if not linea.strip().startswith("--")).strip()
+        if limpio:
+            yield limpio
+
+
+def _a_postgres(sql: str) -> str:
+    """Traduce el SQL del proyecto: '?' -> '%s' y RETURNING id al INSERT."""
+    traducido = sql.replace("%", "%%").replace("?", "%s")
+    if _RE_RETURNING.search(traducido):
+        return traducido
+    encontrado = _RE_INSERT.match(traducido)
+    if encontrado and encontrado.group(1).lower() in _TABLAS_CON_ID:
+        return traducido.rstrip().rstrip(";") + " RETURNING id"
+    return traducido
+
+
+class _ResultadoPostgres:
+    """Cursor mínimo con lo que usa el proyecto: fetch y lastrowid."""
+
+    def __init__(self, cursor, fila_id=None):
+        self._cursor = cursor
+        self._fila_id = fila_id
+
+    @property
+    def lastrowid(self):
+        """Como en sqlite3: el id del INSERT recién ejecutado."""
+        if self._fila_id is None:
+            return None
+        return self._fila_id["id"]
+
+    @property
+    def rowcount(self):
+        return getattr(self._cursor, "rowcount", -1)
+
+    @property
+    def description(self):
+        return getattr(self._cursor, "description", None)
+
+    def fetchone(self):
+        if self._fila_id is not None:
+            return self._fila_id
+        if self._cursor is None:      # INSERT ... DO NOTHING sin fila
+            return None
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        if self._fila_id is not None:
+            return [self._fila_id]
+        if self._cursor is None:
+            return []
+        return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+# --- reutilización de conexiones --------------------------------------
+# Contra la base remota, abrir una conexión cuesta ~1,4 s (TLS + login) y
+# cada consulta ~160 ms de ida y vuelta. La app hace decenas de consultas
+# por pantalla: sin reutilizar, cada vista tardaría decenas de segundos.
+# Se guarda UNA conexión ociosa por hilo (Streamlit corre cada sesión en
+# un hilo) y se descarta si quedó vieja, rota o cambió el esquema.
+_OCIOSAS: dict = {}
+_CANDADO = threading.Lock()
+MAX_OCIOSAS = 4
+_MAX_OCIOSA_SEG = 60.0
+_PING_DESDE_SEG = 15.0
+
+
+def _tomar_ociosa(clave):
+    """Conexión guardada de este hilo, si todavía sirve; si no, None."""
+    with _CANDADO:
+        entrada = _OCIOSAS.pop(threading.get_ident(), None)
+    if entrada is None:
+        return None
+    clave_vieja, con, desde = entrada
+    if clave_vieja != clave or con.closed or con.broken:
+        con.close()
+        return None
+    espera = time.monotonic() - desde
+    if espera > _MAX_OCIOSA_SEG:
+        con.close()
+        return None
+    if espera > _PING_DESDE_SEG:
+        # Pudo cerrarla el servidor por inactividad: se comprueba barato.
+        try:
+            con.rollback()
+            with con.cursor() as cur:
+                cur.execute("SELECT 1")
+            con.rollback()
+        except Exception:
+            con.close()
+            return None
+    return con
+
+
+def _devolver_ociosa(clave, con) -> None:
+    """Guarda la conexión para la próxima consulta del mismo hilo."""
+    with _CANDADO:
+        if len(_OCIOSAS) >= MAX_OCIOSAS:
+            con.close()
+            return
+        anterior = _OCIOSAS.pop(threading.get_ident(), None)
+        if anterior is not None and anterior[1] is not con:
+            anterior[1].close()
+        _OCIOSAS[threading.get_ident()] = (clave, con, time.monotonic())
+
+
+def cerrar_ociosas() -> None:
+    """Cierra las conexiones guardadas (pruebas y cierre ordenado)."""
+    with _CANDADO:
+        for _, con, _ in list(_OCIOSAS.values()):
+            try:
+                con.close()
+            except Exception:
+                pass
+        _OCIOSAS.clear()
+
+
+class _ConexionPostgres:
+    """Envoltorio que hace que psycopg se comporte como sqlite3.
+
+    Traduce los "?" a "%s", agrega "RETURNING id" a los INSERT que lo
+    necesitan (para ``lastrowid``), parte ``executescript`` en sentencias
+    y hace commit al salir del ``with`` / rollback si algo falló.
+    """
+
+    def __init__(self, url: str, clave: tuple):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self._psycopg = psycopg
+        self._integridad = psycopg.errors.IntegrityError
+        self._clave = clave
+        self._prestada = False
+        reusada = _tomar_ociosa(clave)
+        if reusada is not None:
+            self._con = reusada
+            return
+        opciones = {}
+        esquema = _esquema_temporal()
+        if esquema:
+            opciones["options"] = "-c search_path=" + esquema
+        self._con = psycopg.connect(url, row_factory=dict_row, **opciones)
+        if esquema:
+            # Red de seguridad: si el search_path no quedó aplicado, las
+            # tablas se crearían en el esquema real. Mejor fallar.
+            with self._con.cursor() as cur:
+                cur.execute("SELECT current_schema() AS s")
+                fila = cur.fetchone()
+            if not fila or fila["s"] != esquema:
+                self._con.close()
+                raise RuntimeError(
+                    "No se pudo aplicar el search_path temporal "
+                    f"'{esquema}' (¿falta CREATE SCHEMA?)")
+
+    # -- contrato de contexto de sqlite3 -------------------------------
+    def __enter__(self):
+        return self
+
+    def __exit__(self, tipo, valor, traza):
+        if self._con.closed:
+            return False
+        try:
+            if tipo is None:
+                self._con.commit()
+            else:
+                self._con.rollback()
+        except Exception as exc:
+            self._descartar()
+            raise self._traducir(exc) from exc
+        _devolver_ociosa(self._clave, self._con)
+        self._prestada = True
+        return False
+
+    def __del__(self):
+        if getattr(self, "_prestada", False):
+            return       # la conexión sigue viva en la reserva de ociosas
+        try:
+            self._con.close()
+        except Exception:
+            pass
+
+    # -- API mínima ----------------------------------------------------
+    def _traducir(self, exc):
+        if isinstance(exc, self._integridad):
+            return ErrorIntegridad(str(exc))
+        return exc
+
+    def _descartar(self) -> None:
+        """Cierra y olvida la conexión (rota o con error de red)."""
+        self._prestada = False
+        try:
+            self._con.close()
+        except Exception:
+            pass
+
+    def commit(self) -> None:
+        self._con.commit()
+
+    def rollback(self) -> None:
+        self._con.rollback()
+
+    def close(self) -> None:
+        self._prestada = False
+        self._con.close()
+
+    def execute(self, sql: str, parametros=()):
+        sentencia = _a_postgres(sql)
+        pide_id = bool(_RE_RETURNING.search(sentencia)) and \
+            not _RE_RETURNING.search(sql)
+        params = tuple(parametros) if parametros else None
+        cursor = self._con.cursor()
+        try:
+            cursor.execute(sentencia, params)
+            if pide_id:
+                fila = cursor.fetchone()
+                cursor.close()
+                return _ResultadoPostgres(None, fila)
+        except Exception as exc:
+            cursor.close()
+            if isinstance(exc, (self._psycopg.OperationalError,
+                                self._psycopg.InterfaceError)):
+                self._descartar()
+            raise self._traducir(exc) from exc
+        return _ResultadoPostgres(cursor)
+
+    def executescript(self, guion: str):
+        """Ejecuta sentencia por sentencia (psycopg no acepta varias)."""
+        for sentencia in _sentencias(guion):
+            self.execute(sentencia)
+
+
+# Esquemas ya creados en este proceso: evita 6 DDL por cada consulta.
+_ESQUEMA_VERIFICADO: set = set()
+
+
+def _conexion():
+    """Devuelve la conexión activa: Postgres si hay URL, si no SQLite.
+
+    Mismo contrato de siempre: ``with _conexion() as con`` hace commit al
+    salir bien y rollback si algo falla.
+    """
+    url = _url_postgres()
+    if url:
+        clave = (url, _esquema_temporal())
+        con = _ConexionPostgres(url, clave)
+        if clave not in _ESQUEMA_VERIFICADO:
+            try:
+                con.executescript(_ESQUEMA_POSTGRES)
+                con.commit()   # el DDL queda guardado aunque el que llamó
+            except Exception:  # no llegue a hacer commit
+                con.close()
+                raise
+            _ESQUEMA_VERIFICADO.add(clave)
+        return con
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, factory=_ConexionSQLite)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
@@ -112,6 +470,12 @@ CREATE TABLE IF NOT EXISTS tiendas (
 );
 """
 
+# El mismo esquema para Postgres: sólo cambia el autoincremental (los
+# tipos quedan TEXT/INTEGER/REAL igual que en SQLite, sin conversiones).
+_ESQUEMA_POSTGRES = ESQUEMA.replace(
+    "INTEGER PRIMARY KEY AUTOINCREMENT",
+    "INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+
 # Contraseñas por defecto conocidas: prohibidas en cuentas nuevas.
 CONTRASENAS_PROHIBIDAS = ("luis2026!segura", "juan2026!",
                           "cambiaestaclave2026!")
@@ -138,7 +502,7 @@ def _verificar_pw(pw: str, almacenado: str) -> bool:
 
 def init_db(admin_password: str) -> None:
     with _conexion() as con:
-        con.executescript(ESQUEMA)
+        con.executescript(_ESQUEMA_POSTGRES if _url_postgres() else ESQUEMA)
         existe = con.execute(
             "SELECT id FROM usuarios WHERE usuario='luis'").fetchone()
         if existe is None:
@@ -502,7 +866,7 @@ def _cli(argv=None) -> int:
             uid = crear_usuario(args.nombre, args.usuario, args.rol,
                                 args.password)
             print(f"[OK] Usuario creado (id={uid}): {args.usuario}")
-        except sqlite3.IntegrityError:
+        except ErrorIntegridad:
             print(f"[aviso] El usuario '{args.usuario}' ya existe")
     elif args.cmd == "chpw":
         with _conexion() as con:

@@ -1,8 +1,16 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 .venv/
 data/
 media/
 *.db
 *.log
+.env
+.env.local
+*.env.local
 .streamlit/secrets.toml
+
+# credenciales locales (nunca subir)
+.env.local
+.env
+*.env.local

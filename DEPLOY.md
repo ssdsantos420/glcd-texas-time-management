@@ -87,12 +87,20 @@ ninguna base de datos, ninguna carpeta `data/` ni `media/`, ni
 
    ```toml
    MERCH_ADMIN_PASSWORD = "aca-va-tu-clave-larga"
+   # Opcional: para que los datos duren y se compartan con la laptop.
+   DATABASE_URL = "postgresql://usuario:clave@host:5432/postgres"
    ```
 
-   (con las comillas, tal cual). Ese secreto se usa **una sola vez**:
-   cuando la base está vacía, la app crea el usuario `luis` con esa
+   (con las comillas, tal cual). `MERCH_ADMIN_PASSWORD` se usa **una sola
+   vez**: cuando la base está vacía, la app crea el usuario `luis` con esa
    contraseña. Si no ponés el secreto, la app arranca pero no hay nadie
    que pueda entrar.
+
+   **`DATABASE_URL` es opcional**: si está, la app guarda todo en
+   Supabase (Postgres) en vez de SQLite. Sin esa línea la app usa el
+   disco del servidor, que es temporal (ver la advertencia más abajo).
+   La URL exacta está en el archivo `.env.local` de la laptop y **no se
+   sube a GitHub**: se pega sólo acá, en Secrets.
 5. Tocá **Deploy**. La primera vez tarda 2–5 minutos porque instala las
    librerías (`requirements.txt`). Vas a ver los logs.
 
@@ -138,7 +146,24 @@ corre en un contenedor que se reinicia.
 - cuando hacés un cambio en el repositorio y la app se vuelve a
   desplegar.
 
-**Cómo se ve eso en la app** (es la señal de que se reinició el disco):
+### Si pusiste `DATABASE_URL` (Supabase): los datos NO se pierden
+
+Con la línea `DATABASE_URL` en los Secrets, la app guarda en Supabase y
+todo esto **sobrevive** a los reinicios:
+
+- usuarios, contraseñas, rutas del día, tiendas, visitas, marcajes,
+  incidencias y los reportes que se arman con eso.
+- La laptop y el teléfono ven **los mismos datos** (la laptop también
+  usa Supabase cuando tiene `DATABASE_URL` en su `.env.local`).
+
+Lo único que sigue viviendo en el disco temporal del servidor son **las
+fotos** que se suben con las incidencias (`media/`): después de un
+reinicio la incidencia sigue en la base pero la foto ya no se puede
+abrir (el reporte la omite, no rompe).
+
+### Si NO pusiste `DATABASE_URL`
+
+La app usa SQLite dentro del servidor, que es temporal:
 
 - El login sigue funcionando con `luis` y la misma contraseña del
   secreto (la app vuelve a crear ese administrador solo, porque la base
@@ -147,18 +172,32 @@ corre en un contenedor que se reinicia.
   Usuarios queda únicamente `luis`.
 - La **ruta del día**, las **visitas**, los **marcajes** y las
   **incidencias** de días anteriores no están: los KPIs vuelven a cero.
-- Los **reportes PDF** salen vacíos y las fotos de incidencias no
-  existen.
-- Los números de tienda y las rutas cargadas a mano se pierden (el texto
-  del mensaje de WhatsApp se puede volver a pegar con "Importar y
-  revisar").
+- Los **reportes PDF** salen vacíos y las fotos no existen.
 
-**Qué hacer mientras sea gratis**: usarla como prueba y como demo del
-día, y guardar los reportes PDF que necesites conservar (el PDF se
-descarga al teléfono, ahí sí queda). Si necesitan que los datos duren,
-hay que pasar a una base externa (Postgres, por ejemplo en Supabase o
-Neon) o a un servidor con disco propio: la app hoy guarda todo en
-SQLite y habría que cambiar `database.py`.
+**Qué hacer mientras sea gratis**: guardar los reportes PDF que
+necesites conservar (el PDF se descarga al teléfono, ahí sí queda). Para
+que los datos duren, configurá `DATABASE_URL` (Supabase) como se explica
+arriba.
+
+### Cómo pasar los datos de la laptop a Supabase (una sola vez)
+
+En la laptop, con `DATABASE_URL` cargada en `.env.local`:
+
+```
+.\.venv\Scripts\python.exe migrar_a_postgres.py --simular
+.\.venv\Scripts\python.exe migrar_a_postgres.py
+```
+
+El primero sólo cuenta; el segundo copia usuarios, rutas, tiendas,
+visitas, incidencias y marcajes. Lee `data/merchandising.db` **en sólo
+lectura** (no lo modifica) y se puede volver a correr sin duplicar nada.
+
+> **Ojo con el usuario `luis`**: si la nube ya arrancó alguna vez, en
+> Supabase hay un `luis` creado con `MERCH_ADMIN_PASSWORD`. La migración
+> conserva los ids, así que el `luis` de la laptop (id 1) **reemplaza**
+> al de la nube: después de migrar, en el teléfono hay que entrar con la
+> contraseña que usás en la laptop. Los demás usuarios de la laptop
+> (merchandisers, otros admins) se agregan con sus mismas claves.
 
 ---
 
@@ -172,12 +211,15 @@ SQLite y habría que cambiar `database.py`.
 | El botón de ubicación no hace nada | Revisá que el navegador tenga permiso de ubicación para `streamlit.app` y que sea HTTPS. |
 | La base tiene un usuario `luis` con una contraseña vieja | Cambiaste el secreto pero la base no estaba vacía: el secreto solo se usa cuando no hay ningún usuario. **Reboot app**. |
 | Subí `data/merchandising.db` sin querer | Borralo del repositorio: la app crea la base sola. Un `.gitignore` ya lo excluye. |
+| Con `DATABASE_URL`: "connection refused", "password authentication failed" o timeout | Revisá que la URL esté completa en **Secrets** (con `?sslmode=require` si la copiaste de Supabase) y que el proyecto de Supabase no esté pausado. Después **Reboot app**. |
+| Con `DATABASE_URL`: la app tarda varios segundos por pantalla | Cada consulta cruza internet (~160 ms). Es normal en el plan gratuito; con muchos usuarios conviene la URL del *pooler* de Supabase (puerto 6543). |
 
 ## Cambiar la app después
 
 Editá el archivo en GitHub (**Code → archivo → lápiz → Commit**) y, si
-no se redespliega sola, **Manage app → Reboot app**. Recordá que cada
-redespliegue borra los datos (disco temporal).
+no se redespliega sola, **Manage app → Reboot app**. Sin `DATABASE_URL`,
+cada redespliegue borra los datos locales; con `DATABASE_URL` los datos
+quedan en Supabase.
 
 ## Lo que se verificó antes de entregar esta carpeta
 
@@ -185,3 +227,4 @@ redespliegue borra los datos (disco temporal).
 - Arranque en frío (sin `data/` ni `media/`): la app crea las carpetas sola, siembra el admin `luis` desde `MERCH_ADMIN_PASSWORD` y el login funciona.
 - No hay rutas de Windows ni uso de `%TEMP%` en el código; la base y las fotos quedan dentro de la carpeta de la app.
 - No hay contraseñas en el código ni archivo `secrets.toml` en esta carpeta.
+- La misma app corre con Postgres: las pruebas `tests/test_postgres.py` crean un esquema temporal en Supabase, ejercitan usuarios/rutas/visitas/incidencias/marcajes/reportes y lo borran; las pruebas de SQLite siguen pasando. `psycopg` está en `requirements.txt`.
