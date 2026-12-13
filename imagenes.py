@@ -42,3 +42,29 @@ def guardar_foto(datos: bytes, subcarpeta: str) -> str:
     nombre = uuid4().hex + ".jpg"
     img.save(destino / nombre, "JPEG", quality=78, optimize=True)
     return f"{subcarpeta}/{nombre}"
+
+
+# Comprobantes de entrega: viven dentro de la base, así que pesan.
+ANCHO_RECIBO = 1000
+CALIDAD_RECIBO = 75
+
+
+def comprimir_recibo(datos: bytes, ancho_max: int = ANCHO_RECIBO,
+                     calidad: int = CALIDAD_RECIBO) -> bytes:
+    """Comprime el comprobante (JPEG) para guardarlo en la base.
+
+    Ancho máximo 1000 px y calidad 75: la foto del teléfono pesa 3-5 MB y
+    sin comprimir arruinaría la base y el PDF. Queda legible en pantalla y
+    al imprimir (~60-120 KB por hoja). Si llega HEIC, Pillow necesita
+    pillow-heif; sin él se levanta el error para avisar en pantalla.
+    """
+    img = Image.open(io.BytesIO(datos))
+    img = ImageOps.exif_transpose(img)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    if img.width > ancho_max:
+        alto = max(1, round(img.height * ancho_max / img.width))
+        img = img.resize((ancho_max, alto), Image.LANCZOS)
+    salida = io.BytesIO()
+    img.save(salida, "JPEG", quality=calidad, optimize=True)
+    return salida.getvalue()

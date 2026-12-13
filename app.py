@@ -403,6 +403,11 @@ def _coordenadas() -> tuple:
         if ubicacion and ubicacion.get("latitude") is not None:
             st.session_state["gps"] = (float(ubicacion["latitude"]),
                                        float(ubicacion["longitude"]))
+            # La precisión en metros la informa el navegador: sirve para
+            # marcar los tramos de millas "poco confiables".
+            precision = ubicacion.get("accuracy")
+            if precision is not None:
+                st.session_state["gps_precision"] = float(precision)
             st.success("📍 Ubicación capturada.")
     except Exception:
         pass
@@ -941,6 +946,87 @@ def vista_merch(yo: dict) -> None:
             for t in ruta["tiendas"]:
                 st.write(f"• {t}")
 
+        # --- Llegada a la tienda y millas del día ----------------------
+        # El punto lo confirma la persona: no hay rastreo en segundo plano
+        # (el navegador deja de mandar ubicación al apagar la pantalla).
+        st.subheader("Llegué a la tienda")
+        nombres_ruta = ([t["direccion"] or t["numero"] for t in detalle]
+                        if detalle else list(ruta["tiendas"]))
+        visitadas = {v["tienda"] for v in db.listar_visitas(ruta["id"])}
+        faltantes = [n for n in nombres_ruta if n and n not in visitadas]
+        orden_siguiente = (nombres_ruta.index(faltantes[0]) + 1
+                           if faltantes else None)
+        millas_hoy = db.millas_del_dia(yo["id"], hoy)
+        if faltantes:
+            st.caption(f"Siguiente tienda: {faltantes[0]}")
+        if st.button("Llegué a la tienda", type="primary", width="stretch",
+                     key="btn_llegada"):
+            lat_llegada, lon_llegada = coords if coords else (None, None)
+            if lat_llegada is None:
+                st.warning("El navegador no dio ubicación: la llegada se "
+                           "guarda igual y queda marcada «sin ubicación».")
+            db.registrar_llegada(
+                yo["id"],
+                orden=orden_siguiente or (len(millas_hoy["llegadas"]) + 1),
+                lat=lat_llegada, lon=lon_llegada,
+                precision_m=st.session_state.get("gps_precision"))
+            st.rerun()
+        if millas_hoy["llegadas"] and millas_hoy["tramos"]:
+            ultimo_tramo = millas_hoy["tramos"][-1]
+            st.success(f"Tramo: {ultimo_tramo['millas']:.1f} mi · "
+                       f"Acumulado hoy: {ultimo_tramo['acumulado']:.1f} mi")
+            st.caption("Millas estimadas entre puntos confirmados: no es "
+                       "el odómetro del vehículo.")
+        if millas_hoy["llegadas"]:
+            with st.expander(f"Llegadas de hoy "
+                             f"({len(millas_hoy['llegadas'])})"):
+                st.dataframe(pd.DataFrame([
+                    {"Hora": llegada["momento"][11:16],
+                     "Orden": llegada["orden"],
+                     "Tienda": llegada.get("tienda") or "(sin reporte)",
+                     "GPS": ("sí" if llegada["lat"] is not None
+                             else "sin ubicación")}
+                    for llegada in millas_hoy["llegadas"]]))
+
+        # --- Comprobante de entrega del próximo reporte -----------------
+        # Fuera del formulario: st.file_uploader no funciona dentro de
+        # st.form. La foto se comprime y queda en la base con la visita.
+        st.subheader("Comprobante de entrega")
+        st.caption("Foto del papel que da la tienda al recibir la "
+                   "mercancía. La cámara se abre, toma la foto y se cierra "
+                   "sola; se guarda dentro de la base junto con la visita.")
+        pendientes = st.session_state.setdefault("recibos_pendientes", [])
+        foto_nueva = capturar_foto("Foto del comprobante", "recibo_nuevo")
+        if st.button("Agregar comprobante", width="stretch",
+                     key="btn_agregar_recibo"):
+            if foto_nueva is None:
+                st.error("Toma o sube la foto del comprobante primero.")
+            else:
+                try:
+                    pendientes.append(
+                        imagenes.comprimir_recibo(foto_nueva.getvalue()))
+                except Exception as exc:
+                    st.error(f"No se pudo preparar la foto: {exc}")
+                else:
+                    st.session_state["recibos_pendientes"] = pendientes
+                    st.rerun()
+        if pendientes:
+            st.success(f"{len(pendientes)} comprobante(s) listo(s) para la "
+                       "próxima visita.")
+            columnas = st.columns(min(len(pendientes), 3))
+            for i, datos in enumerate(pendientes):
+                with columnas[i % len(columnas)]:
+                    st.image(datos, width=140)
+                    if st.button("Quitar", key=f"quitar_pend_{i}",
+                                 width="stretch"):
+                        pendientes.pop(i)
+                        st.session_state["recibos_pendientes"] = pendientes
+                        st.rerun()
+            if st.button("Descartar todos", key="descartar_pend",
+                         width="stretch"):
+                st.session_state["recibos_pendientes"] = []
+                st.rerun()
+
         st.subheader("Registrar visita")
         with st.form("visita"):
             tienda = st.selectbox("Tienda", ruta["tiendas"])
@@ -951,6 +1037,9 @@ def vista_merch(yo: dict) -> None:
                                 ["Regular", "Auditoría", "Surtido",
                                  "Promoción"])
             notas = st.text_area("Notas")
+            if pendientes:
+                st.caption(f"Se van a guardar {len(pendientes)} "
+                           "comprobante(s) con esta visita.")
             if st.form_submit_button("Guardar visita", type="primary"):
                 if not (_validar_hora(hora_inicio)
                         and _validar_hora(hora_fin)):
@@ -962,12 +1051,30 @@ def vista_merch(yo: dict) -> None:
                              "de inicio.")
                 else:
                     lat, lon = coords if coords else (None, None)
-                    db.registrar_visita(ruta["id"], tienda,
-                                        hora_inicio.strip(),
-                                        hora_fin.strip(), tipo, notas,
-                                        lat, lon)
+                    vid = db.registrar_visita(ruta["id"], tienda,
+                                              hora_inicio.strip(),
+                                              hora_fin.strip(), tipo, notas,
+                                              lat, lon)
+                    if tienda in nombres_ruta:
+                        try:
+                            db.vincular_llegada(yo["id"], hoy,
+                                                nombres_ruta.index(tienda) + 1,
+                                                vid)
+                        except Exception:
+                            pass
+                    guardados = 0
+                    for datos in pendientes:
+                        try:
+                            db.crear_recibo(vid, datos)
+                            guardados += 1
+                        except Exception as exc:
+                            st.error("La visita se guardó, pero un "
+                                     f"comprobante falló: {exc}")
+                    st.session_state["recibos_pendientes"] = []
+                    aviso = (f" con {guardados} comprobante(s)" if guardados
+                             else " SIN comprobante")
                     st.success(f"Visita a '{tienda}' registrada"
-                               f"{' con GPS' if lat else ''}.")
+                               f"{' con GPS' if lat else ''}{aviso}.")
                     st.rerun()
 
         visitas = db.listar_visitas(ruta["id"])
@@ -980,6 +1087,44 @@ def vista_merch(yo: dict) -> None:
                      "Fin": v["hora_fin"],
                      "Minutos": db.minutos_visita(v),
                      "Tipo": v["tipo"]} for v in visitas]))
+
+            # --- Comprobantes ya guardados de cada visita ----------------
+            st.markdown("**Comprobantes de entrega de las visitas**")
+            for v in visitas:
+                recibos = db.listar_recibos(v["id"])
+                estado = (f"{len(recibos)} comprobante(s)"
+                          if recibos else "SIN COMPROBANTE")
+                with st.expander(f"{v['tienda']} · {v['hora_inicio']} · "
+                                 f"{estado}"):
+                    if recibos:
+                        columnas = st.columns(min(len(recibos), 3))
+                        for i, recibo in enumerate(recibos):
+                            datos = db.obtener_imagen_recibo(recibo["id"])
+                            with columnas[i % len(columnas)]:
+                                if datos:
+                                    st.image(datos["imagen"], width=140)
+                                if st.button("Quitar",
+                                             key=f"quitar_rec_{recibo['id']}",
+                                             width="stretch"):
+                                    db.eliminar_recibo(recibo["id"])
+                                    st.rerun()
+                    foto_extra = capturar_foto(
+                        "Agregar otro comprobante", f"rec_{v['id']}")
+                    if st.button("Agregar comprobante a esta visita",
+                                 key=f"agregar_rec_{v['id']}"):
+                        if foto_extra is None:
+                            st.error("Toma o sube la foto primero.")
+                        else:
+                            try:
+                                db.crear_recibo(
+                                    v["id"], imagenes.comprimir_recibo(
+                                        foto_extra.getvalue()))
+                            except Exception as exc:
+                                st.error(f"No se pudo guardar el "
+                                         f"comprobante: {exc}")
+                            else:
+                                st.success("Comprobante guardado.")
+                                st.rerun()
 
             # --- Registrar incidencia (SIN st.form: los uploaders de
             # fotos no están permitidos dentro de forms en Streamlit)
@@ -1112,6 +1257,37 @@ def _sembrar_admin_inicial() -> None:
 
 
 # -------------------------------------------------------------- main
+def bloque_mi_cuenta(yo: dict) -> None:
+    """Permite a cualquier usuario cambiar su propia contraseña.
+
+    Está en la barra lateral para que no ocupe lugar en el trabajo diario,
+    pero quede a mano cuando alguien entra por primera vez con una clave
+    genérica y necesita poner la suya.
+    """
+    with st.sidebar:
+        with st.expander("Mi cuenta"):
+            st.caption(f"{yo['nombre']} · {yo['rol']}")
+            with st.form("form_mi_clave", clear_on_submit=True):
+                actual = st.text_input("Contraseña actual", type="password")
+                nueva = st.text_input("Contraseña nueva", type="password",
+                                      help="Mínimo 8 caracteres.")
+                repetir = st.text_input("Repetir la nueva", type="password")
+                if st.form_submit_button("Cambiar contraseña"):
+                    if db.autenticar(yo["usuario"], actual) is None:
+                        st.error("La contraseña actual no es correcta.")
+                    elif nueva != repetir:
+                        st.error("La contraseña nueva no coincide.")
+                    else:
+                        try:
+                            db.cambiar_password(yo["id"], nueva)
+                        except ValueError as exc:
+                            st.error(str(exc))
+                        except Exception as exc:
+                            st.error(f"No se pudo cambiar: {exc}")
+                        else:
+                            st.success("Contraseña cambiada. Anotala.")
+
+
 def main() -> None:
     _sembrar_admin_inicial()
     with st.sidebar:
@@ -1123,6 +1299,7 @@ def main() -> None:
         iniciar_sesion()
         return
     yo = st.session_state["usuario"]
+    bloque_mi_cuenta(yo)
     if yo["rol"].lower() == "admin":
         vista_admin(yo)
     else:

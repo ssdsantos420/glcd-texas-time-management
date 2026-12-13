@@ -1,14 +1,21 @@
-"""pdf_report.py — reporte diario en PDF (fpdf2).
+"""pdf_report.py - reporte diario en PDF (fpdf2).
 
 generar_reporte_dia(merch_id, fecha) -> bytes PDF con tiendas, visitas,
 minutos, incidencias (con fotos embebidas) y resumen del día.
 """
 from __future__ import annotations
 
+import io
+
 from fpdf import FPDF
 
 import database as db
 from imagenes import ruta_absoluta
+
+# Ancho (mm) de la foto del comprobante: media página de ancho útil.
+ANCHO_FOTO_RECIBO = 80
+VERDE_CONFIRMADA = (21, 128, 61)
+GRIS_SIN_COMPROBANTE = (107, 114, 128)
 
 
 def _hora_corta(momento: str | None) -> str:
@@ -51,6 +58,128 @@ def _bloque_jornada(pdf: FPDF, merch_id: int, fecha: str) -> None:
     pdf.ln(3)
 
 
+def _bloque_recorrido(pdf: FPDF, millas: dict,
+                      titulo: str = "Recorrido del dia") -> None:
+    """Llegadas del día, tramos en millas y total (dos números rotulados).
+
+    Nunca se presenta como odómetro: es una estimación geográfica entre
+    los puntos que confirmó la persona.
+    """
+    pdf.ln(2)
+    pdf.set_font("helvetica", "B", 12)
+    pdf.cell(0, 8, titulo, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+    if not millas["tramos"]:
+        pdf.cell(0, 6, "  Sin llegadas ni tramos para calcular.",
+                 new_x="LMARGIN", new_y="NEXT")
+        return
+    pdf.set_font("helvetica", "", 9)
+    for tramo in millas["tramos"]:
+        aviso = "" if tramo["confiable"] else "  (poco confiable)"
+        pdf.cell(0, 6,
+                 f"  {tramo['hasta']}: {tramo['millas']:.1f} mi -> "
+                 f"acumulado {tramo['acumulado']:.1f} mi{aviso}",
+                 new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "B", 10)
+    pdf.cell(0, 7,
+             f"Total del dia: {millas['millas_directas']:.1f} mi directas  |  "
+             f"{millas['millas_estimadas']:.1f} mi estimadas de manejo "
+             f"(factor {millas['factor_ruta']:.2f})",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "I", 8)
+    pdf.cell(0, 5, "Estimacion geografica entre los puntos del dia; no es "
+                   "el odometro del vehiculo.", new_x="LMARGIN",
+             new_y="NEXT")
+    for aviso in millas["avisos"]:
+        pdf.cell(0, 5, "  * " + aviso, new_x="LMARGIN", new_y="NEXT")
+    if millas["sin_visita"]:
+        pdf.set_font("helvetica", "B", 9)
+        pdf.cell(0, 6, "Llegadas sin reporte:", new_x="LMARGIN",
+                 new_y="NEXT")
+        pdf.set_font("helvetica", "", 9)
+        for llegada in millas["sin_visita"]:
+            sin_gps = " (sin ubicacion)" if llegada["lat"] is None else ""
+            pdf.cell(0, 5,
+                     f"  {_hora_corta(llegada['momento'])} - llegada "
+                     f"{llegada['orden']}{sin_gps}", new_x="LMARGIN",
+                     new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+
+
+def _numeros_por_tienda(detalle) -> dict:
+    """Mapa nombre/dirección de tienda -> número (#6742), si se conoce."""
+    mapa = {}
+    for t in detalle or []:
+        numero = (t.get("numero") or "").strip()
+        direccion = (t.get("direccion") or "").strip()
+        if numero:
+            mapa[numero] = numero
+            if direccion:
+                mapa[direccion] = numero
+    return mapa
+
+
+def _texto_aviso(pdf: FPDF, texto: str) -> None:
+    pdf.set_font("helvetica", "I", 9)
+    pdf.cell(0, 6, "  " + texto, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+
+
+def _bloque_recibos(pdf: FPDF, visita: dict, recibos: list[dict],
+                    numero: str = "") -> bool:
+    """Dibuja el comprobante de entrega de una visita.
+
+    Devuelve True si la visita queda confirmada (tiene al menos un
+    comprobante). Si una imagen no se puede leer, escribe "comprobante no
+    disponible" y sigue: el PDF nunca falla por una foto rota.
+    """
+    tienda = visita.get("tienda") or "Tienda"
+    numero_txt = f" ({numero})" if numero else ""
+    hora = _hora_corta(visita.get("hora_inicio"))
+    pdf.ln(1)
+    pdf.set_font("helvetica", "B", 10)
+    pdf.cell(0, 6, f"Comprobante de entrega - {tienda}{numero_txt} - "
+                   f"check-in {hora}", new_x="LMARGIN", new_y="NEXT")
+    confirmada = bool(recibos)
+    if confirmada:
+        pdf.set_text_color(*VERDE_CONFIRMADA)
+        etiqueta = f"CONFIRMADA - {len(recibos)} comprobante(s)"
+    else:
+        pdf.set_text_color(*GRIS_SIN_COMPROBANTE)
+        etiqueta = "SIN COMPROBANTE"
+    pdf.cell(0, 6, etiqueta, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0, 0, 0)
+    for recibo in recibos:
+        datos = db.obtener_imagen_recibo(recibo["id"])
+        if not datos or not datos.get("imagen"):
+            _texto_aviso(pdf, "comprobante no disponible")
+            continue
+        pdf.set_font("helvetica", "", 9)
+        pdf.cell(0, 5, f"  Hoja {recibo.get('orden', 1)}",
+                 new_x="LMARGIN", new_y="NEXT")
+        try:
+            pdf.image(io.BytesIO(datos["imagen"]), w=ANCHO_FOTO_RECIBO)
+            pdf.ln(2)
+        except Exception:
+            # Imagen corrupta o formato que el PDF no entiende.
+            _texto_aviso(pdf, "comprobante no disponible")
+    return confirmada
+
+
+def _resumen_recibos(pdf: FPDF, total: int, confirmadas: int) -> None:
+    """Resumen final: visitas, confirmadas y sin comprobante."""
+    sin_comprobante = max(0, total - confirmadas)
+    pdf.ln(2)
+    pdf.set_font("helvetica", "B", 11)
+    pdf.cell(0, 7, f"Comprobantes de entrega: {confirmadas} confirmadas | "
+                   f"{sin_comprobante} sin comprobante | "
+                   f"{total} visitas", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "I", 8)
+    pdf.cell(0, 5, "Una visita cuenta como confirmada solo si tiene al "
+                   "menos un comprobante.", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+
+
 def resumen_periodo(merch_id: int, desde: str, hasta: str) -> list[dict]:
     """Un registro por día con actividad entre ``desde`` y ``hasta``.
 
@@ -83,6 +212,7 @@ def resumen_periodo(merch_id: int, desde: str, hasta: str) -> list[dict]:
                 "salida": salidas[-1] if salidas else None,
                 "minutos": db.horas_trabajadas(merch_id, f),
                 "visitas": visitas,
+                "tiendas_detalle": (ruta or {}).get("tiendas_detalle") or [],
                 "abierta": bool(entradas) and not salidas,
             })
         fecha += _dt.timedelta(days=1)
@@ -165,12 +295,21 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
     # Detalle de visitas por día
     pdf.set_font("helvetica", "B", 12)
     pdf.cell(0, 8, "Detalle de visitas", new_x="LMARGIN", new_y="NEXT")
+    total_visitas = 0
+    total_confirmadas = 0
     for fila in filas:
         if not fila["visitas"]:
             continue
         pdf.set_font("helvetica", "B", 10)
         pdf.cell(0, 7, f"{fila['fecha']}", new_x="LMARGIN", new_y="NEXT")
+        millas_dia = db.millas_del_dia(merch_id, fila["fecha"])
+        if millas_dia["tramos"] or millas_dia["llegadas"]:
+            _bloque_recorrido(pdf, millas_dia,
+                              f"Recorrido del {fila['fecha']}")
+            pdf.ln(1)
         pdf.set_font("helvetica", "", 10)
+        mapa = _numeros_por_tienda(fila.get("tiendas_detalle"))
+        recibos = db.recibos_por_visita([v["id"] for v in fila["visitas"]])
         for v in fila["visitas"]:
             pdf.cell(0, 6,
                      f"  {v['tienda']} | {v['hora_inicio']}-{v['hora_fin']} "
@@ -178,7 +317,13 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
                      new_x="LMARGIN", new_y="NEXT")
             if v["notas"]:
                 pdf.multi_cell(0, 6, f"    Notas: {v['notas']}")
+            total_visitas += 1
+            if _bloque_recibos(pdf, v, recibos.get(v["id"], []),
+                               mapa.get(v["tienda"], "")):
+                total_confirmadas += 1
         pdf.ln(1)
+
+    _resumen_recibos(pdf, total_visitas, total_confirmadas)
 
     pdf.ln(2)
     pdf.set_font("helvetica", "I", 9)
@@ -238,12 +383,19 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
             pdf.cell(0, 7, f"  - {t}", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
 
+    # Recorrido del día (llegadas + millas estimadas)
+    _bloque_recorrido(pdf, db.millas_del_dia(merch_id, fecha))
+    pdf.ln(2)
+
     # Visitas
     visitas = db.listar_visitas(ruta["id"])
     pdf.set_font("helvetica", "B", 12)
     pdf.cell(0, 8, f"Visitas registradas: {len(visitas)}",
              new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("helvetica", "", 10)
+    mapa_numeros = _numeros_por_tienda(detalle)
+    recibos = db.recibos_por_visita([v["id"] for v in visitas])
+    confirmadas = 0
     for v in visitas:
         pdf.cell(0, 6,
                  f"  {v['tienda']} | {v['hora_inicio']}-{v['hora_fin']} "
@@ -251,6 +403,9 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
                  new_x="LMARGIN", new_y="NEXT")
         if v["notas"]:
             pdf.multi_cell(0, 6, f"    Notas: {v['notas']}")
+        if _bloque_recibos(pdf, v, recibos.get(v["id"], []),
+                           mapa_numeros.get(v["tienda"], "")):
+            confirmadas += 1
     pdf.ln(3)
 
     # Incidencias con fotos
@@ -273,6 +428,8 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
             if p is not None and p.exists():
                 pdf.image(str(p), w=45)
                 pdf.ln(2)
+
+    _resumen_recibos(pdf, len(visitas), confirmadas)
 
     pdf.ln(3)
     pdf.set_font("helvetica", "I", 9)
