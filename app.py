@@ -434,6 +434,22 @@ def iniciar_sesion() -> None:
         'gestionar rutas, visitas e incidencias.</p>',
         unsafe_allow_html=True,
     )
+    # Diagnóstico visible: sin usuarios nadie puede entrar y el error de
+    # "contraseña incorrecta" no explica nada. Se dice qué falta.
+    try:
+        hay_usuarios = bool(db.listar_usuarios())
+    except Exception:
+        hay_usuarios = True
+    if not hay_usuarios:
+        st.error(
+            "La base está vacía: todavía no hay ningún usuario creado.")
+        st.info(
+            "Falta configurar la clave del administrador. En Streamlit "
+            "Cloud: **Settings → Secrets** y agregá una línea así:\n\n"
+            "```\nMERCH_ADMIN_PASSWORD = \"tu-clave\"\n```\n\n"
+            "Guardá y reiniciá la app. Después entrás con el usuario "
+            "**luis** y esa misma clave.")
+        return
     with st.form("login"):
         usuario = st.text_input("Usuario")
         password = st.text_input("Contraseña", type="password")
@@ -1060,12 +1076,20 @@ def _sembrar_admin_inicial() -> None:
     try:
         if db.listar_usuarios():
             return
-        clave = os.environ.get("MERCH_ADMIN_PASSWORD")
+        # Se aceptan los dos nombres usados en el proyecto: el de la nube
+        # (MERCH_ADMIN_PASSWORD en los Secretos de Streamlit) y el del
+        # instalador local (ADMIN_PASSWORD en .streamlit/secrets.toml).
+        clave = (os.environ.get("MERCH_ADMIN_PASSWORD")
+                 or os.environ.get("ADMIN_PASSWORD"))
         if not clave:
-            try:
-                clave = st.secrets.get("MERCH_ADMIN_PASSWORD")
-            except Exception:
-                clave = None
+            for nombre in ("MERCH_ADMIN_PASSWORD", "ADMIN_PASSWORD"):
+                try:
+                    valor = st.secrets.get(nombre)
+                except Exception:
+                    valor = None
+                if valor:
+                    clave = valor
+                    break
         if clave:
             db.init_db(clave)
     except Exception:
