@@ -6,6 +6,7 @@ secondaryBackgroundColor = "#F1EDE4"
 textColor = "#23272E"
 
 [server]
+enableStaticServing = true
 headless = true
 port = 8501
 address = "0.0.0.0"

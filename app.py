@@ -15,8 +15,22 @@ import importar_rutas
 from pdf_report import (generar_reporte_dia, generar_reporte_periodo,
                         resumen_periodo)
 
-st.set_page_config(page_title="GLCD TEXAS TIME MANAGEMENT", page_icon="🏪",
-                   layout="wide")
+st.set_page_config(page_title="GLCD TEXAS TIME MANAGEMENT",
+                   page_icon="static/icon-192.png", layout="wide")
+
+# Lo que convierte la web en una app instalable en el teléfono: el manifiesto
+# le dice al navegador el nombre, el ícono y que abra sin barra de direcciones.
+# Streamlit sirve los archivos de la carpeta static en /app/static/.
+PWA_ETIQUETAS = """
+<link rel="manifest" href="app/static/manifest.json">
+<link rel="apple-touch-icon" href="app/static/apple-touch-icon.png">
+<meta name="theme-color" content="#0D47A1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="GLCD Texas">
+<meta name="mobile-web-app-capable" content="yes">
+"""
+st.markdown(PWA_ETIQUETAS, unsafe_allow_html=True)
 
 CSS_MOVIL = """
 <style>
