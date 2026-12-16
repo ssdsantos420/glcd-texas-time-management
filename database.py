@@ -137,7 +137,8 @@ _RE_RETURNING = re.compile(r"\bRETURNING\b", re.IGNORECASE)
 _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "marcajes", "tiendas", "recibos_visita",
                             "llegadas", "creditos", "fotos_credito",
-                            "ajustes_millas"})
+                            "ajustes_millas", "sucesos_visita",
+                            "fotos_suceso"})
 
 
 def _sentencias(guion: str):
@@ -488,10 +489,26 @@ CREATE TABLE IF NOT EXISTS marcajes (
     momento TEXT NOT NULL,
     lat REAL,
     lon REAL,
+    precision_m REAL,
     millas_ruta REAL,
     minutos_ruta REAL,
     calculado_en TEXT,
     metodo TEXT
+);
+CREATE TABLE IF NOT EXISTS sucesos_visita (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visita_id INTEGER NOT NULL REFERENCES visitas(id) ON DELETE CASCADE,
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+    momento TEXT NOT NULL,
+    texto TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fotos_suceso (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    suceso_id INTEGER NOT NULL REFERENCES sucesos_visita(id) ON DELETE CASCADE,
+    imagen BLOB,
+    tipo_mime TEXT,
+    orden INTEGER NOT NULL DEFAULT 1,
+    momento TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tiendas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -578,6 +595,7 @@ _COLUMNAS_NUEVAS = (
     ("marcajes", "minutos_ruta", "REAL"),
     ("marcajes", "calculado_en", "TEXT"),
     ("marcajes", "metodo", "TEXT"),
+    ("marcajes", "precision_m", "REAL"),
 )
 
 
@@ -835,15 +853,87 @@ def obtener_ruta_del_dia(uid: int, fecha: str):
 
 
 # ----------------------------------------------------------- visitas
+def buscar_visita_igual(ruta_id: int, tienda: str, hora_inicio: str,
+                        hora_fin: str, tipo: str):
+    """Id de una visita ya registrada con los mismos datos, o None (B5).
+
+    Un doble toque de "Guardar visita" o reenviar el mismo formulario no
+    puede crear una segunda visita: esta búsqueda es la que lo detecta.
+    """
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT id FROM visitas WHERE ruta_id=? AND tienda=? AND "
+            "hora_inicio=? AND hora_fin=? AND tipo=? ORDER BY id LIMIT 1",
+            (ruta_id, tienda, hora_inicio, hora_fin, tipo)).fetchone()
+    return int(fila["id"]) if fila else None
+
+
 def registrar_visita(ruta_id: int, tienda: str, hora_inicio: str,
                      hora_fin: str, tipo: str, notas: str = None,
-                     lat: float = None, lon: float = None) -> int:
+                     lat: float = None, lon: float = None,
+                     llegada_id: int = None,
+                     permitir_repetida: bool = False) -> int:
+    """Registra una visita y devuelve su id.
+
+    Bloque 5: si ya existe una visita en la misma ruta con la misma
+    tienda, hora de inicio, hora de fin y tipo, **no se inserta otra**:
+    se devuelve la existente (doble toque o reenvío no duplica visitas).
+    ``permitir_repetida=True`` deja crear duplicados a propósito (pruebas
+    y casos especiales).
+
+    Bloque 5: si se pasa ``llegada_id`` (la llegada de "Llegué a la
+    tienda"), la visita **hereda su ubicación** y queda atada a esa
+    llegada en la misma transacción: o se guarda todo o no se guarda
+    nada. Si no se pasan lat/lon, se usan los de la llegada.
+    """
     with _conexion() as con:
+        if not permitir_repetida:
+            fila = con.execute(
+                "SELECT id FROM visitas WHERE ruta_id=? AND tienda=? AND "
+                "hora_inicio=? AND hora_fin=? AND tipo=? ORDER BY id LIMIT 1",
+                (ruta_id, tienda, hora_inicio, hora_fin, tipo)).fetchone()
+            if fila is not None:
+                if llegada_id is not None:
+                    con.execute(
+                        "UPDATE llegadas SET visita_id=? WHERE id=? AND "
+                        "visita_id IS NULL", (fila["id"], llegada_id))
+                return int(fila["id"])
+        if llegada_id is not None:
+            llegada = con.execute(
+                "SELECT * FROM llegadas WHERE id=?", (llegada_id,)).fetchone()
+            if llegada is None:
+                raise ValueError("La llegada no existe.")
+            ruta = con.execute("SELECT * FROM rutas WHERE id=?",
+                               (ruta_id,)).fetchone()
+            if ruta is not None and (
+                    llegada["usuario_id"] != ruta["usuario_id"]
+                    or llegada["fecha"] != ruta["fecha"]):
+                raise ValueError("La llegada no corresponde a esta ruta.")
+            if lat is None and lon is None:
+                lat, lon = llegada["lat"], llegada["lon"]
         cur = con.execute(
             "INSERT INTO visitas (ruta_id,tienda,hora_inicio,hora_fin,"
             "tipo,notas,lat,lon) VALUES (?,?,?,?,?,?,?,?)",
             (ruta_id, tienda, hora_inicio, hora_fin, tipo, notas, lat, lon))
-        return cur.lastrowid
+        visita_id = cur.lastrowid
+        if llegada_id is not None:
+            con.execute("UPDATE llegadas SET visita_id=? WHERE id=?",
+                        (visita_id, llegada_id))
+        return visita_id
+
+
+def llegada_pendiente(uid: int, fecha: str) -> dict:
+    """Última llegada del día que todavía no tiene visita (bloque 5).
+
+    Es la que ancla el formulario de visita: tienda y hora quedan fijas a
+    lo que se registró al tocar "Llegué a la tienda".
+    """
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT * FROM llegadas WHERE usuario_id=? AND fecha=? AND "
+            "visita_id IS NULL ORDER BY momento DESC, id DESC LIMIT 1",
+            (uid, fecha)).fetchone()
+    return dict(fila) if fila else None
 
 
 def obtener_visita(vid: int) -> dict:
@@ -1279,12 +1369,13 @@ def kpis_admin(fecha: str) -> dict:
 
 # ---------------------------------------------------------- marcajes
 def registrar_marcaje(uid: int, tipo: str, lat: float = None,
-                      lon: float = None) -> int:
+                      lon: float = None, precision_m: float = None) -> int:
     """Clock in/out. tipo debe ser 'in' o 'out'.
 
     En el clock out se mide el tramo que cierra el recorrido (desde el
     último punto) y se congela en la fila del marcaje: así el PDF no tiene
-    que volver a calcularlo nunca.
+    que volver a calcularlo nunca. ``precision_m`` es la precisión que
+    informa el GPS: con eso se marcan los extremos "poco confiables".
     """
     if tipo not in ("in", "out"):
         raise ValueError("tipo debe ser 'in' o 'out'")
@@ -1292,9 +1383,9 @@ def registrar_marcaje(uid: int, tipo: str, lat: float = None,
     fecha = ahora_ts.strftime("%Y-%m-%d")
     with _conexion() as con:
         cur = con.execute(
-            "INSERT INTO marcajes (usuario_id,tipo,fecha,momento,lat,lon) "
-            "VALUES (?,?,?,?,?,?)",
-            (uid, tipo, fecha, ahora_ts.isoformat(), lat, lon))
+            "INSERT INTO marcajes (usuario_id,tipo,fecha,momento,lat,lon,"
+            "precision_m) VALUES (?,?,?,?,?,?,?)",
+            (uid, tipo, fecha, ahora_ts.isoformat(), lat, lon, precision_m))
         marcaje_id = cur.lastrowid
         if tipo == "out":
             anterior = _ultimo_punto_previo(con, uid, fecha)
@@ -1307,10 +1398,13 @@ def registrar_marcaje(uid: int, tipo: str, lat: float = None,
 
 
 def _ultimo_punto_previo(con, uid: int, fecha: str):
-    """Último punto registrado antes del clock out (llegada o entrada)."""
+    """Último punto registrado antes del clock out (llegada o entrada).
+
+    Se ordena por hora real (``momento``), no por la posición en la ruta.
+    """
     llegada = con.execute(
         "SELECT id, momento, lat, lon FROM llegadas WHERE usuario_id=? AND "
-        "fecha=? ORDER BY orden DESC, id DESC LIMIT 1",
+        "fecha=? ORDER BY momento DESC, id DESC LIMIT 1",
         (uid, fecha)).fetchone()
     entrada = con.execute(
         "SELECT id, momento, lat, lon FROM marcajes WHERE usuario_id=? AND "
@@ -1364,6 +1458,142 @@ def horas_trabajadas(uid: int, fecha: str) -> float:
     if inicio is not None:
         total += (ahora() - inicio).total_seconds() / 60.0
     return total
+
+
+# ------------------------------------------- sucesos por visita (B5)
+# Hilo de lo que pasó en una visita: sólo se agrega. No existe editar ni
+# borrar a propósito: en un reclamo un historial editable no prueba nada.
+def _sucesos_con_autor(con, visita_ids) -> list[dict]:
+    if not visita_ids:
+        return []
+    marcas = ",".join("?" for _ in visita_ids)
+    filas = con.execute(
+        "SELECT s.id, s.visita_id, s.usuario_id, s.momento, s.texto, "
+        "u.nombre AS autor, u.usuario AS autor_usuario, "
+        "(SELECT COUNT(*) FROM fotos_suceso f WHERE f.suceso_id = s.id) "
+        "AS n_fotos FROM sucesos_visita s "
+        "LEFT JOIN usuarios u ON u.id = s.usuario_id "
+        f"WHERE s.visita_id IN ({marcas}) ORDER BY s.momento, s.id",
+        tuple(visita_ids)).fetchall()
+    return [dict(f) for f in filas]
+
+
+def crear_suceso(visita_id: int, usuario_id: int, texto: str,
+                 fotos: list = None) -> int:
+    """Agrega un suceso (comentario) a una visita y devuelve su id.
+
+    - Texto obligatorio; las fotos (bytes JPEG) son opcionales.
+    - Autor = ``usuario_id``. Un merchandiser sólo puede comentar sus
+      propias visitas; un administrador, cualquiera.
+    - No se edita ni se borra: sólo se agrega.
+    """
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("El texto del suceso es obligatorio.")
+    momento = ahora().isoformat()
+    with _conexion() as con:
+        visita = con.execute(
+            "SELECT v.id, r.usuario_id AS dueno FROM visitas v "
+            "JOIN rutas r ON r.id = v.ruta_id WHERE v.id=?",
+            (visita_id,)).fetchone()
+        if visita is None:
+            raise ValueError("La visita no existe.")
+        autor = con.execute("SELECT rol FROM usuarios WHERE id=?",
+                            (usuario_id,)).fetchone()
+        if autor is None:
+            raise ValueError("El usuario no existe.")
+        es_admin = (autor["rol"] or "").strip().lower() == "admin"
+        if not es_admin and visita["dueno"] != usuario_id:
+            raise PermissionError("Sólo el dueño de la visita o un "
+                                  "administrador puede comentarla.")
+        cur = con.execute(
+            "INSERT INTO sucesos_visita (visita_id,usuario_id,momento,"
+            "texto) VALUES (?,?,?,?)",
+            (visita_id, usuario_id, momento, texto))
+        suceso_id = cur.lastrowid
+        orden = 0
+        for datos in (fotos or []):
+            if not datos:
+                continue
+            orden += 1
+            con.execute(
+                "INSERT INTO fotos_suceso (suceso_id,imagen,tipo_mime,orden,"
+                "momento) VALUES (?,?,?,?,?)",
+                (suceso_id, datos, "image/jpeg", orden, momento))
+        return suceso_id
+
+
+def listar_sucesos(visita_id: int) -> list[dict]:
+    """Sucesos de la visita (del más viejo al más nuevo), sin bytes."""
+    with _conexion() as con:
+        return _sucesos_con_autor(con, [visita_id])
+
+
+def contar_sucesos(visita_id: int) -> int:
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT COUNT(*) AS n FROM sucesos_visita WHERE visita_id=?",
+            (visita_id,)).fetchone()
+    return int(fila["n"])
+
+
+def fotos_por_suceso(suceso_ids) -> dict:
+    """Fotos de los sucesos (sin bytes), agrupadas por suceso."""
+    sucesos = [int(i) for i in (suceso_ids or []) if i is not None]
+    if not sucesos:
+        return {}
+    marcas = ",".join("?" for _ in sucesos)
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT id, suceso_id, orden, momento FROM fotos_suceso "
+            f"WHERE suceso_id IN ({marcas}) ORDER BY suceso_id, orden, id",
+            tuple(sucesos)).fetchall()
+    agrupado: dict = {}
+    for fila in filas:
+        agrupado.setdefault(fila["suceso_id"], []).append(dict(fila))
+    return agrupado
+
+
+def sucesos_por_visita(visita_ids) -> dict:
+    """Sucesos (con autor y fotos sin bytes) agrupados por visita (PDF)."""
+    ids = [int(i) for i in (visita_ids or []) if i is not None]
+    if not ids:
+        return {}
+    with _conexion() as con:
+        sucesos = _sucesos_con_autor(con, ids)
+    fotos = fotos_por_suceso([s["id"] for s in sucesos])
+    agrupado: dict = {}
+    for suceso in sucesos:
+        suceso["fotos"] = fotos.get(suceso["id"], [])
+        agrupado.setdefault(suceso["visita_id"], []).append(suceso)
+    return agrupado
+
+
+def obtener_imagen_suceso(foto_id: int):
+    """Bytes de una foto de suceso, o None si no existe."""
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT imagen, tipo_mime FROM fotos_suceso WHERE id=?",
+            (foto_id,)).fetchone()
+    if not fila or not fila["imagen"]:
+        return None
+    return {"imagen": fila["imagen"],
+            "tipo_mime": fila["tipo_mime"] or "image/jpeg"}
+
+
+def visitas_recientes(uid: int, dias: int = 14, limite: int = 60) -> list[dict]:
+    """Visitas de los últimos ``dias`` de un merchandiser (para comentar)."""
+    desde = (ahora() - timedelta(days=int(dias))).strftime("%Y-%m-%d")
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT v.*, r.fecha AS fecha, "
+            "(SELECT COUNT(*) FROM sucesos_visita s "
+            " WHERE s.visita_id = v.id) AS n_sucesos "
+            "FROM visitas v JOIN rutas r ON r.id = v.ruta_id "
+            "WHERE r.usuario_id=? AND r.fecha>=? "
+            "ORDER BY r.fecha DESC, v.hora_inicio DESC, v.id DESC LIMIT ?",
+            (uid, desde, int(limite))).fetchall()
+    return [dict(f) for f in filas]
 
 
 # --------------------------------------- llegadas y millas (B3 y B3.1)
@@ -1484,10 +1714,13 @@ def _calcular_tramo(lat1, lon1, lat2, lon2) -> dict:
             "metodo": METODO_RECTO, "calculado_en": momento}
 
 
-def _punto_anterior(con, uid: int, fecha: str, orden: int):
-    """Último punto del día antes de la llegada con ese ``orden``.
+def _punto_anterior(con, uid: int, fecha: str, momento: str,
+                    excluir_id: int = None):
+    """Último punto registrado ANTES de ese momento (llegada o entrada).
 
-    Devuelve ``("marcajes"|"llegadas", fila)`` o None si no hay nada.
+    Se ordena por hora real, no por la posición en la ruta (bloque 5): si
+    el merchandiser visita las tiendas en otro orden, el tramo se mide
+    desde el punto anterior de verdad.
     """
     entrada = con.execute(
         "SELECT id, momento, lat, lon FROM marcajes WHERE usuario_id=? AND "
@@ -1495,11 +1728,18 @@ def _punto_anterior(con, uid: int, fecha: str, orden: int):
         (uid, fecha)).fetchone()
     previa = con.execute(
         "SELECT id, momento, lat, lon FROM llegadas WHERE usuario_id=? AND "
-        "fecha=? AND orden<? ORDER BY orden DESC, id DESC LIMIT 1",
-        (uid, fecha, orden)).fetchone()
+        "fecha=? AND id<>? AND momento<? ORDER BY momento DESC, id DESC "
+        "LIMIT 1",
+        (uid, fecha, excluir_id if excluir_id is not None else -1,
+         momento)).fetchone()
     candidatos = [("marcajes", entrada), ("llegadas", previa)]
     candidatos = [(tabla, fila) for tabla, fila in candidatos
                   if fila is not None]
+    if not candidatos:
+        return None
+    # La entrada cuenta sólo si es anterior a la llegada que se está midiendo.
+    candidatos = [par for par in candidatos
+                  if par[1]["momento"] <= momento]
     if not candidatos:
         return None
     return max(candidatos, key=lambda par: par[1]["momento"])
@@ -1519,12 +1759,15 @@ def registrar_llegada(uid: int, orden: int = None, lat: float = None,
     """Registra la llegada a una tienda y devuelve la fila guardada.
 
     - ``orden`` identifica la tienda dentro del día (1, 2, 3…). Si se
-      toca dos veces el botón para la misma tienda, se **actualiza** la
-      llegada anterior en lugar de duplicarla.
+      toca dos veces el botón para la misma tienda se **actualiza** la
+      llegada anterior, salvo que el tramo ya esté medido: en ese caso el
+      segundo toque es un no-op con aviso (``ya_registrado=True``) y el
+      punto no se mueve (bloque 5: el tramo congelado es prueba de pago y
+      no puede quedar apuntando a otro punto).
     - Sin ``orden`` se usa el siguiente número del día.
     - Sin GPS se guarda igual, con lat/lon nulos ("sin ubicación").
-    - Al registrar se mide el tramo desde el punto anterior y **se
-      congela** en la fila (no se vuelve a calcular nunca).
+    - Al registrar se mide el tramo desde el punto anterior (por hora
+      real) y **se congela** en la fila (no se vuelve a calcular nunca).
     """
     fecha = hoy()
     momento = ahora().isoformat()
@@ -1537,36 +1780,42 @@ def registrar_llegada(uid: int, orden: int = None, lat: float = None,
             orden = fila["siguiente"] if fila else 1
         orden = int(orden)
         fila = con.execute(
-            "SELECT id, millas_ruta FROM llegadas WHERE usuario_id=? AND "
+            "SELECT id, millas_ruta, metodo FROM llegadas WHERE usuario_id=? AND "
             "fecha=? AND orden=?", (uid, fecha, orden)).fetchone()
+        ya_medida = (fila is not None and fila["millas_ruta"] is not None
+                     and (fila["metodo"] or "") != METODO_SIN_CALCULAR)
+        if ya_medida:
+            guardada = con.execute(
+                "SELECT * FROM llegadas WHERE id=?", (fila["id"],)).fetchone()
+            resultado = dict(guardada)
+            resultado["ya_registrado"] = True
+            return resultado
         if fila:
             con.execute(
                 "UPDATE llegadas SET momento=?, lat=?, lon=?, precision_m=? "
                 "WHERE id=?",
                 (momento, lat, lon, precision_m, fila["id"]))
             llegada_id = fila["id"]
-            ya_medido = fila["millas_ruta"] is not None
         else:
             cur = con.execute(
                 "INSERT INTO llegadas (fecha,usuario_id,orden,momento,lat,"
                 "lon,precision_m) VALUES (?,?,?,?,?,?,?)",
                 (fecha, uid, orden, momento, lat, lon, precision_m))
             llegada_id = cur.lastrowid
-            ya_medido = False
-        if not ya_medido:
-            anterior = _punto_anterior(con, uid, fecha, orden)
-            if anterior is not None:
-                tabla, punto = anterior
-                tramo = _calcular_tramo(punto["lat"], punto["lon"],
-                                        lat, lon)
-            else:
-                tramo = {"millas": 0.0, "minutos": None,
-                         "metodo": METODO_SIN_CALCULAR,
-                         "calculado_en": momento}
-            _guardar_tramo(con, "llegadas", llegada_id, tramo)
+        anterior = _punto_anterior(con, uid, fecha, momento, llegada_id)
+        if anterior is not None:
+            tabla, punto = anterior
+            tramo = _calcular_tramo(punto["lat"], punto["lon"], lat, lon)
+        else:
+            tramo = {"millas": 0.0, "minutos": None,
+                     "metodo": METODO_SIN_CALCULAR,
+                     "calculado_en": momento}
+        _guardar_tramo(con, "llegadas", llegada_id, tramo)
         guardada = con.execute(
             "SELECT * FROM llegadas WHERE id=?", (llegada_id,)).fetchone()
-    return dict(guardada)
+    resultado = dict(guardada)
+    resultado["ya_registrado"] = False
+    return resultado
 
 
 def listar_llegadas(uid: int = None, fecha: str = None) -> list[dict]:
@@ -1607,27 +1856,41 @@ def _precision_ok(precision) -> bool:
 
 
 def _puntos_del_dia(con, uid: int, fecha: str):
-    """Puntos del día en orden (Entrada, llegadas, Salida) y avisos."""
+    """Puntos del día en orden por HORA REAL (Entrada, llegadas, Salida).
+
+    Bloque 5: las llegadas se ordenan por ``momento`` (no por la posición
+    planificada en la ruta). Si el orden real no coincide con el
+    planificado, cada llegada fuera de orden queda marcada
+    (``fuera_de_orden=True``) y se agrega un aviso. El campo ``orden`` de
+    cada punto sigue siendo el número planificado.
+    """
     marcajes = [dict(f) for f in con.execute(
-        "SELECT id, tipo, momento, lat, lon, millas_ruta, minutos_ruta, "
-        "metodo, calculado_en FROM marcajes WHERE usuario_id=? AND "
+        "SELECT id, tipo, momento, lat, lon, precision_m, millas_ruta, "
+        "minutos_ruta, metodo, calculado_en FROM marcajes WHERE usuario_id=? AND "
         "fecha=? ORDER BY momento, id", (uid, fecha))]
     llegadas = [dict(f) for f in con.execute(
         "SELECT l.*, v.tienda AS tienda FROM llegadas l "
         "LEFT JOIN visitas v ON v.id = l.visita_id "
-        "WHERE l.usuario_id=? AND l.fecha=? ORDER BY l.orden, l.id",
+        "WHERE l.usuario_id=? AND l.fecha=? ORDER BY l.momento, l.id",
         (uid, fecha))]
     entradas = [m for m in marcajes if m["tipo"] == "in"]
     salidas = [m for m in marcajes if m["tipo"] == "out"]
     puntos: list[dict] = []
     avisos: list[str] = []
 
+    # Orden real vs. orden planificado de la ruta (bloque 5).
+    planes = [l["orden"] for l in llegadas]
+    fuera_de_orden = {
+        l["id"] for i, l in enumerate(llegadas)
+        if l["orden"] != sorted(planes)[i]
+    }
+
     if entradas:
         e = entradas[0]
         puntos.append({"_tabla": "marcajes", "_id": e["id"],
                        "tipo": "clock in", "momento": e["momento"],
                        "lat": e["lat"], "lon": e["lon"],
-                       "precision_m": None,
+                       "precision_m": e["precision_m"],
                        "millas_ruta": e["millas_ruta"],
                        "minutos_ruta": e["minutos_ruta"],
                        "metodo": e["metodo"],
@@ -1636,10 +1899,12 @@ def _puntos_del_dia(con, uid: int, fecha: str):
     else:
         avisos.append("Falta el clock in: se cuenta desde la primera "
                       "llegada.")
-    for llegada in llegadas:
+    for numero_real, llegada in enumerate(llegadas, start=1):
         tienda = llegada.get("tienda") or ""
-        etiqueta = "Llegada " + str(llegada["orden"]) + " " + \
+        etiqueta = "Llegada " + str(numero_real) + " " + \
                    _hhmm(llegada["momento"])
+        if llegada["id"] in fuera_de_orden:
+            etiqueta += " (fuera del orden planificado)"
         if tienda:
             etiqueta += " · " + tienda
         if llegada["lat"] is None:
@@ -1654,13 +1919,16 @@ def _puntos_del_dia(con, uid: int, fecha: str):
                        "calculado_en": llegada["calculado_en"],
                        "llegada_id": llegada["id"],
                        "visita_id": llegada["visita_id"],
+                       "orden_plan": llegada["orden"],
+                       "numero_real": numero_real,
+                       "fuera_de_orden": llegada["id"] in fuera_de_orden,
                        "tienda": tienda, "etiqueta": etiqueta})
     if salidas:
         s = salidas[-1]
         puntos.append({"_tabla": "marcajes", "_id": s["id"],
                        "tipo": "clock out", "momento": s["momento"],
                        "lat": s["lat"], "lon": s["lon"],
-                       "precision_m": None,
+                       "precision_m": s["precision_m"],
                        "millas_ruta": s["millas_ruta"],
                        "minutos_ruta": s["minutos_ruta"],
                        "metodo": s["metodo"],
@@ -1669,6 +1937,9 @@ def _puntos_del_dia(con, uid: int, fecha: str):
     elif llegadas:
         avisos.append("Falta el clock out: se cuenta hasta la última "
                       "llegada.")
+    if fuera_de_orden:
+        avisos.append("El orden real de las llegadas no coincide con el "
+                      "planificado: las millas se cuentan por hora real.")
     return puntos, llegadas, avisos
 
 
@@ -1771,7 +2042,8 @@ def millas_del_dia(uid: int, fecha: str) -> dict:
                            "minutos": minutos, "metodo": metodo,
                            "calculado_en": calculado_en,
                            "acumulado": acumulado,
-                           "confiable": confiable})
+                           "confiable": confiable,
+                           "fuera_de_orden": bool(b.get("fuera_de_orden"))})
         ajuste = _obtener_ajuste(con, uid, fecha)
 
     millas_calle = round(sum(t["millas"] for t in tramos
@@ -1804,6 +2076,8 @@ def millas_del_dia(uid: int, fecha: str) -> dict:
         "ajuste": ajuste,
         "tramos_total": len(tramos),
         "tramos_estimados": len(estimados),
+        "orden_real_distinto": any(p.get("fuera_de_orden")
+                                   for p in puntos),
         "puntos": puntos,
         "tramos": tramos,
         "avisos": avisos,

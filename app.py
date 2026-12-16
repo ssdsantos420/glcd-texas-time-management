@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timedelta
 
 from fechas import ATAJOS, calcular_rango
@@ -430,25 +431,63 @@ def _inyectar_estilos() -> None:
         st.markdown(CSS_OSCURO, unsafe_allow_html=True)
 
 
+FRESCURA_GPS_SEG = 180      # el clock out exige una ubicación reciente
+
+
+def _gps_fresco(segundos: int = FRESCURA_GPS_SEG) -> bool:
+    """¿La ubicación en pantalla se capturó hace poco? (bloque 5)
+
+    El widget de geolocalización no trae marca de tiempo: se guarda el
+    reloj de cuándo llegó la ubicación y se exige que sea reciente para el
+    clock out. Si es vieja, no se registra: se pide una captura fresca.
+    """
+    momento = st.session_state.get("gps_momento")
+    if momento is None:
+        return False
+    return (time.time() - float(momento)) <= segundos
+
+
 def _coordenadas() -> tuple:
-    """Lat/lon SOLO desde el GPS del navegador (obligatorio para clock)."""
+    """Lat/lon SOLO desde el GPS del navegador (obligatorio para clock).
+
+    Guarda además el reloj de captura (``gps_momento``): el widget devuelve
+    siempre la última ubicación guardada, así que sin reloj no se puede
+    saber si es de ahora o de hace media hora.
+    """
     try:
         from streamlit_geolocation import streamlit_geolocation
         ubicacion = streamlit_geolocation()
         if ubicacion and ubicacion.get("latitude") is not None:
-            st.session_state["gps"] = (float(ubicacion["latitude"]),
-                                       float(ubicacion["longitude"]))
+            nuevas = (float(ubicacion["latitude"]),
+                      float(ubicacion["longitude"]))
+            if st.session_state.get("gps") != nuevas:
+                st.session_state["gps_momento"] = time.time()
+                st.success("📍 Ubicación capturada.")
+            st.session_state["gps"] = nuevas
             # La precisión en metros la informa el navegador: sirve para
             # marcar los tramos de millas "poco confiables".
             precision = ubicacion.get("accuracy")
             if precision is not None:
                 st.session_state["gps_precision"] = float(precision)
-            st.success("📍 Ubicación capturada.")
     except Exception:
         pass
     gps = st.session_state.get("gps")
     if gps:
-        st.caption(f"📍 GPS: {gps[0]:.5f}, {gps[1]:.5f}")
+        momento = st.session_state.get("gps_momento")
+        if momento is None:
+            edad_txt = "sin hora de captura"
+        else:
+            edad = int(max(0, time.time() - float(momento)))
+            edad_txt = (f"capturada hace {edad // 60} min {edad % 60:02d} s"
+                        if edad >= 60 else f"capturada hace {edad} s")
+        st.caption(f"📍 GPS: {gps[0]:.5f}, {gps[1]:.5f} · {edad_txt}")
+        if not _gps_fresco():
+            if st.button("📍 Confirmar ubicación actual",
+                         key="btn_gps_fresco", width="stretch"):
+                st.session_state["gps_momento"] = time.time()
+                st.rerun()
+            st.caption("Para el clock out hace falta una ubicación reciente: "
+                       "toca el botón de ubicación o confirma la actual.")
     else:
         st.caption("📍 Toca el botón de ubicación y concede el permiso "
                    "para poder registrar tu clock in/out.")
@@ -1087,9 +1126,9 @@ def vista_admin(yo: dict) -> None:
     c3.metric("Pendientes", k["pendientes"])
     c4.metric("Fecha", hoy)
 
-    (pestaña_kpis, pestaña_creditos, pestaña1, pestaña2, pestaña3, pestaña4,
-     pestaña5) = st.tabs(
-        ["Resumen", "Créditos", "Rutas", "Usuarios", "Incidencias",
+    (pestaña_kpis, pestaña_creditos, pestaña_sucesos, pestaña1, pestaña2,
+     pestaña3, pestaña4, pestaña5) = st.tabs(
+        ["Resumen", "Créditos", "Sucesos", "Rutas", "Usuarios", "Incidencias",
          "Reportes", "📍 Ubicaciones"])
 
     # ------------------------------------------------ KPIs con gráficas
@@ -1112,6 +1151,39 @@ def vista_admin(yo: dict) -> None:
     # ------------------------------------------------------ créditos
     with pestaña_creditos:
         panel_creditos(yo)
+
+    # --------------------------------------------- hilo de sucesos (B5)
+    with pestaña_sucesos:
+        st.subheader("Hilo de sucesos por visita")
+        st.caption("Lo que pasó en cada visita queda como historial: sólo "
+                   "se agrega, no se edita ni se borra. El admin puede "
+                   "comentar cualquier visita.")
+        usuarios_s = db.listar_usuarios()
+        merchs_s = [u for u in usuarios_s
+                    if u["rol"].lower() != "admin"]
+        if not merchs_s:
+            st.info("No hay merchandisers todavía.")
+        else:
+            m_s = st.selectbox("Merchandiser", merchs_s,
+                               format_func=lambda u: u["nombre"],
+                               key="sucesos_merch")
+            hoy_s = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
+            fecha_s = st.date_input("Día de la visita",
+                                    value=hoy_s, max_value=hoy_s,
+                                    key="sucesos_fecha")
+            ruta_s = db.obtener_ruta_del_dia(m_s["id"],
+                                             fecha_s.strftime("%Y-%m-%d"))
+            visitas_s = db.listar_visitas(ruta_s["id"]) if ruta_s else []
+            if not visitas_s:
+                st.info("Ese día no tiene visitas registradas.")
+            else:
+                v_s = st.selectbox(
+                    "Visita", visitas_s,
+                    format_func=lambda v: f"{v['tienda']} · "
+                                          f"{v['hora_inicio']}-"
+                                          f"{v['hora_fin']}",
+                    key="sucesos_visita")
+                bloque_sucesos_visita(yo, v_s, f"adm_{v_s['id']}")
 
     # --------------------------------------------------------- rutas
     with pestaña1:
@@ -1351,6 +1423,94 @@ def vista_admin(yo: dict) -> None:
 
 
 # ----------------------------------------------------- merchandiser
+def bloque_sucesos_visita(yo: dict, visita: dict, clave: str) -> None:
+    """Hilo de sucesos de una visita (bloque 5).
+
+    Sólo se agregan: no hay editar ni borrar (db.crear_suceso no lo
+    permite). Merchandiser sólo en sus visitas; admin en cualquiera: eso
+    lo valida la base. ``clave`` mantiene únicos los widgets entre
+    pantallas (hoy / admin / visita anterior).
+    """
+    sucesos = db.listar_sucesos(visita["id"])
+    with st.expander(f"Sucesos de {visita.get('tienda', '')} "
+                     f"({len(sucesos)})"):
+        if sucesos:
+            for s in sucesos:
+                autor = s.get("autor") or s.get("autor_usuario") or "Autor"
+                st.markdown(f"**{s['momento'][11:16]} · {autor}** — "
+                            f"{s['texto']}")
+                if s.get("n_fotos"):
+                    fotos = db.fotos_por_suceso([s["id"]]).get(s["id"], [])
+                    columnas = st.columns(min(len(fotos), 3))
+                    for i, f in enumerate(fotos):
+                        datos = db.obtener_imagen_suceso(f["id"])
+                        if datos:
+                            columnas[i % len(columnas)].image(
+                                datos["imagen"], width=130)
+                st.divider()
+        else:
+            st.caption("Sin sucesos todavía.")
+
+        clave_fotos = f"sucesos_pend_{clave}"
+        pendientes = st.session_state.setdefault(clave_fotos, [])
+        foto = capturar_foto("Foto del suceso (opcional)",
+                             f"suceso_{clave}")
+        if st.button("Agregar foto al suceso", width="stretch",
+                     key=f"btn_foto_suceso_{clave}"):
+            if foto is None:
+                st.error("Toma o sube la foto primero.")
+            else:
+                try:
+                    pendientes.append(
+                        imagenes.comprimir_recibo(foto.getvalue()))
+                except Exception as exc:
+                    st.error(f"No se pudo preparar la foto: {exc}")
+                else:
+                    st.session_state[clave_fotos] = pendientes
+                    st.rerun()
+        if pendientes:
+            st.caption(f"{len(pendientes)} foto(s) listas para el suceso.")
+            columnas = st.columns(min(len(pendientes), 3))
+            for i, datos in enumerate(pendientes):
+                with columnas[i % len(columnas)]:
+                    st.image(datos, width=120)
+                    if st.button("Quitar",
+                                 key=f"quitar_foto_suceso_{clave}_{i}"):
+                        pendientes.pop(i)
+                        st.session_state[clave_fotos] = pendientes
+                        st.rerun()
+        with st.form(f"form_suceso_{clave}"):
+            texto = st.text_area("Comentario del suceso",
+                                 key=f"suceso_texto_{clave}")
+            if st.form_submit_button("Agregar suceso"):
+                try:
+                    db.crear_suceso(visita["id"], yo["id"], texto,
+                                    fotos=pendientes)
+                except Exception as exc:
+                    st.error(f"No se pudo guardar el suceso: {exc}")
+                else:
+                    st.session_state[clave_fotos] = []
+                    _limpiar_foto_pendiente(f"suceso_{clave}")
+                    st.success("Suceso agregado.")
+                    st.rerun()
+
+
+def bloque_sucesos_anteriores(yo: dict) -> None:
+    """Comentar una visita de días anteriores (bloque 5)."""
+    st.markdown("**Comentar una visita de días anteriores**")
+    recientes = db.visitas_recientes(yo["id"], dias=14)
+    if not recientes:
+        st.caption("No hay visitas de los últimos 14 días.")
+        return
+    eleccion = st.selectbox(
+        "Visita anterior", recientes,
+        format_func=lambda v: f"{v.get('fecha', '')} · {v['tienda']} · "
+                              f"{v['hora_inicio']} "
+                              f"({v.get('n_sucesos', 0)} sucesos)",
+        key="suceso_visita_anterior")
+    bloque_sucesos_visita(yo, eleccion, f"prev_{eleccion['id']}")
+
+
 def vista_merch(yo: dict) -> None:
     st.title(f"Hola, {yo['nombre']}")
     hoy = db.hoy()
@@ -1364,21 +1524,28 @@ def vista_merch(yo: dict) -> None:
     else:
         st.info("Estás FUERA (sin clock in activo).")
     coords = _coordenadas()
+    precision_gps = st.session_state.get("gps_precision")
     c_in, c_out = st.columns(2)
     if c_in.button("⏰ Clock in", width="stretch"):
         if not coords:
             st.error("El GPS es obligatorio para el clock in: toca el "
                      "botón de ubicación y concede el permiso.")
         else:
-            db.registrar_marcaje(yo["id"], "in", coords[0], coords[1])
+            db.registrar_marcaje(yo["id"], "in", coords[0], coords[1],
+                                 precision_m=precision_gps)
             st.success("Clock in registrado con GPS.")
             st.rerun()
     if c_out.button("⏱ Clock out", width="stretch"):
         if not coords:
             st.error("El GPS es obligatorio para el clock out: toca el "
                      "botón de ubicación y concede el permiso.")
+        elif not _gps_fresco():
+            st.warning("La ubicación en pantalla es vieja. Antes del clock "
+                       "out: toca el botón de ubicación (o «Confirmar "
+                       "ubicación actual») y vuelve a pulsar Clock out.")
         else:
-            db.registrar_marcaje(yo["id"], "out", coords[0], coords[1])
+            db.registrar_marcaje(yo["id"], "out", coords[0], coords[1],
+                                 precision_m=precision_gps)
             st.success("Clock out registrado con GPS.")
             st.rerun()
     marcajes_hoy = [m for m in db.listar_marcajes(hoy)
@@ -1434,12 +1601,19 @@ def vista_merch(yo: dict) -> None:
             if lat_llegada is None:
                 st.warning("El navegador no dio ubicación: la llegada se "
                            "guarda igual y queda marcada «sin ubicación».")
-            db.registrar_llegada(
+            fila_llegada = db.registrar_llegada(
                 yo["id"],
                 orden=orden_siguiente or (len(millas_hoy["llegadas"]) + 1),
                 lat=lat_llegada, lon=lon_llegada,
                 precision_m=st.session_state.get("gps_precision"))
+            if fila_llegada.get("ya_registrado"):
+                st.session_state["llegada_aviso"] = (
+                    "La llegada a esa tienda ya estaba registrada: el punto "
+                    "y el tramo no cambian (el tramo ya medido es prueba).")
             st.rerun()
+        if st.session_state.pop("llegada_aviso", None):
+            st.info("La llegada a esa tienda ya estaba registrada: el punto "
+                    "y el tramo no cambian (el tramo ya medido es prueba).")
         if millas_hoy["llegadas"] and millas_hoy["tramos"]:
             ultimo_tramo = millas_hoy["tramos"][-1]
             st.success(f"Tramo: {ultimo_tramo['millas']:.1f} mi · "
@@ -1500,11 +1674,33 @@ def vista_merch(yo: dict) -> None:
                 st.rerun()
 
         st.subheader("Registrar visita")
-        with st.form("visita"):
-            tienda = st.selectbox("Tienda", ruta["tiendas"])
-            c1, c2 = st.columns(2)
-            hora_inicio = c1.text_input("Hora de inicio (HH:MM)", "09:00")
-            hora_fin = c2.text_input("Hora de fin (HH:MM)", "10:30")
+        # Bloque 5 (idea A): si hay una llegada sin visita, la visita queda
+        # anclada a esa llegada: tienda y hora fijas, ubicación heredada.
+        pendiente = db.llegada_pendiente(yo["id"], hoy)
+        with st.form("visita", clear_on_submit=True):
+            if pendiente is not None:
+                orden_p = int(pendiente["orden"])
+                tienda = (nombres_ruta[orden_p - 1]
+                          if 1 <= orden_p <= len(nombres_ruta)
+                          else f"Tienda {orden_p}")
+                hora_llegada = pendiente["momento"][11:16]
+                c1, c2 = st.columns(2)
+                c1.text_input("Tienda (fijada por «Llegué»)", tienda,
+                              disabled=True)
+                hora_inicio = c1.text_input("Hora de inicio (fijada)",
+                                            hora_llegada, disabled=True)
+                hora_fin = c2.text_input("Hora de fin (HH:MM)", "10:30")
+                llegada_id = pendiente["id"]
+                lat, lon = pendiente["lat"], pendiente["lon"]
+                st.caption("La visita hereda la ubicación de esa llegada: no "
+                           "se vuelve a pedir el GPS.")
+            else:
+                tienda = st.selectbox("Tienda", ruta["tiendas"])
+                c1, c2 = st.columns(2)
+                hora_inicio = c1.text_input("Hora de inicio (HH:MM)", "09:00")
+                hora_fin = c2.text_input("Hora de fin (HH:MM)", "10:30")
+                llegada_id = None
+                lat, lon = coords if coords else (None, None)
             tipo = st.selectbox("Tipo de visita",
                                 ["Regular", "Auditoría", "Surtido",
                                  "Promoción"])
@@ -1522,32 +1718,57 @@ def vista_merch(yo: dict) -> None:
                     st.error("La hora de fin debe ser distinta a la "
                              "de inicio.")
                 else:
-                    lat, lon = coords if coords else (None, None)
-                    vid = db.registrar_visita(ruta["id"], tienda,
-                                              hora_inicio.strip(),
-                                              hora_fin.strip(), tipo, notas,
-                                              lat, lon)
-                    if tienda in nombres_ruta:
-                        try:
-                            db.vincular_llegada(yo["id"], hoy,
-                                                nombres_ruta.index(tienda) + 1,
-                                                vid)
-                        except Exception:
-                            pass
-                    guardados = 0
-                    for datos in pendientes:
-                        try:
-                            db.crear_recibo(vid, datos)
-                            guardados += 1
-                        except Exception as exc:
-                            st.error("La visita se guardó, pero un "
-                                     f"comprobante falló: {exc}")
-                    st.session_state["recibos_pendientes"] = []
-                    aviso = (f" con {guardados} comprobante(s)" if guardados
-                             else " SIN comprobante")
-                    st.success(f"Visita a '{tienda}' registrada"
-                               f"{' con GPS' if lat else ''}{aviso}.")
-                    st.rerun()
+                    ya_existia = db.buscar_visita_igual(
+                        ruta["id"], tienda, hora_inicio.strip(),
+                        hora_fin.strip(), tipo)
+                    try:
+                        vid = db.registrar_visita(
+                            ruta["id"], tienda, hora_inicio.strip(),
+                            hora_fin.strip(), tipo, notas, lat, lon,
+                            llegada_id=llegada_id)
+                    except Exception as exc:
+                        st.error(f"No se pudo registrar la visita: {exc}")
+                        vid = None
+                    if vid is not None:
+                        if llegada_id is None and tienda in nombres_ruta:
+                            try:
+                                db.vincular_llegada(
+                                    yo["id"], hoy,
+                                    nombres_ruta.index(tienda) + 1, vid)
+                            except Exception:
+                                pass
+                        guardados = 0
+                        for datos in pendientes:
+                            try:
+                                db.crear_recibo(vid, datos)
+                                guardados += 1
+                            except Exception as exc:
+                                st.error("La visita se guardó, pero un "
+                                         f"comprobante falló: {exc}")
+                        st.session_state["recibos_pendientes"] = []
+                        aviso = (f" con {guardados} comprobante(s)"
+                                 if guardados else " SIN comprobante")
+                        origen = (" (ubicación heredada de la llegada)"
+                                  if llegada_id is not None
+                                  else (" con GPS" if lat else ""))
+                        if ya_existia is not None:
+                            st.session_state["visita_aviso"] = (
+                                "info",
+                                "Esa visita ya estaba registrada: no se "
+                                "duplicó." + (f" Se agregaron {guardados} "
+                                              "comprobante(s)."
+                                              if guardados else ""))
+                        else:
+                            st.session_state["visita_aviso"] = (
+                                "ok", f"Visita a '{tienda}' registrada"
+                                      f"{origen}{aviso}.")
+                        st.rerun()
+
+        aviso_visita = st.session_state.pop("visita_aviso", None)
+        if aviso_visita:
+            tipo_aviso, texto_aviso = aviso_visita
+            (st.info(texto_aviso) if tipo_aviso == "info"
+             else st.success(texto_aviso))
 
         visitas = db.listar_visitas(ruta["id"])
         if visitas:
@@ -1597,6 +1818,11 @@ def vista_merch(yo: dict) -> None:
                             else:
                                 st.success("Comprobante guardado.")
                                 st.rerun()
+
+            # --- Hilo de sucesos por visita (bloque 5) ----------------
+            st.markdown("**Sucesos de las visitas (sólo se agregan)**")
+            for v in visitas:
+                bloque_sucesos_visita(yo, v, f"hoy_{v['id']}")
 
             # --- Registrar incidencia (SIN st.form: los uploaders de
             # fotos no están permitidos dentro de forms en Streamlit)
@@ -1692,6 +1918,9 @@ def vista_merch(yo: dict) -> None:
 
         st.divider()
         bloque_credito_tienda(yo, ruta)
+
+        st.divider()
+        bloque_sucesos_anteriores(yo)
 
     if st.button("Cerrar sesión"):
         del st.session_state["usuario"]

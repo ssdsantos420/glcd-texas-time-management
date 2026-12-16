@@ -43,7 +43,7 @@ CUERPO_PT = 9.5
 CHICO_PT = 8
 
 ANCHO_FOTO_RECIBO = 78            # mm (máximo 80, dos por fila)
-ALTO_MAX_FOTO = 112              # mm: una foto muy alta se achica
+ALTO_MAX_FOTO = 90               # mm: una foto muy alta se achica
 BORDE_TARJETA = 3                # mm, borde izquierdo azul
 PADDING_TARJETA = 4              # mm
 
@@ -292,11 +292,11 @@ def _datos_jornada(merch_id: int, fecha: str) -> dict:
     """Entrada, salida y minutos del día (de los marcajes)."""
     with db._conexion() as con:
         filas = con.execute(
-            "SELECT tipo, momento, lat, lon FROM marcajes "
+            "SELECT tipo, momento, lat, lon, precision_m FROM marcajes "
             "WHERE usuario_id=? AND fecha=? ORDER BY momento, id",
             (merch_id, fecha)).fetchall()
-    entradas = [f for f in filas if f["tipo"] == "in"]
-    salidas = [f for f in filas if f["tipo"] == "out"]
+    entradas = [dict(f) for f in filas if f["tipo"] == "in"]
+    salidas = [dict(f) for f in filas if f["tipo"] == "out"]
     return {
         "entrada": entradas[0] if entradas else None,
         "salida": salidas[-1] if salidas else None,
@@ -344,13 +344,15 @@ def _tabla_recorrido(pdf: _Reporte, millas: dict) -> None:
         if tipo == "llegada":
             llegada_n += 1
             nombre = f"Llegada {llegada_n}"
+            if punto.get("fuera_de_orden"):
+                nombre += " *"
             lugar = punto.get("tienda") or "Sin reporte"
             if punto.get("lat") is None:
                 lugar += " (sin ubicación)"
         elif tipo == "clock in":
-            nombre, lugar = "Entrada", "Clock in"
+            nombre, lugar = "Entrada", "Entrada"
         else:
-            nombre, lugar = "Salida", "Clock out"
+            nombre, lugar = "Salida", "Salida"
         tramo_txt = acum_txt = ""
         if i > 0 and i - 1 < len(tramos):
             tramo = tramos[i - 1]
@@ -365,6 +367,9 @@ def _tabla_recorrido(pdf: _Reporte, millas: dict) -> None:
     if any(t.get("metodo") != db.METODO_CALLE for t in tramos):
         _nota(pdf, "* tramo estimado con línea recta x1.3 (el servicio de "
                    "rutas no respondió ese día).")
+    if any(p.get("fuera_de_orden") for p in puntos):
+        _nota(pdf, "* llegada fuera del orden planificado: las millas se "
+                   "cuentan por la hora real de llegada.")
 
 
 # ---------------------------------------------- tarjetas de visita (B6)
@@ -411,6 +416,117 @@ def _filas_fotos(fotos: list) -> list:
     return [fotos[i:i + 2] for i in range(0, len(fotos), 2)]
 
 
+def _tamano_foto(imagen, ancho_mm: float, alto_max: float):
+    """(ancho, alto) en mm manteniendo proporción y con tope de alto."""
+    if not imagen:
+        return None
+    try:
+        with Image.open(io.BytesIO(imagen)) as img:
+            ancho_px, alto_px = img.size
+    except Exception:
+        return None
+    if not ancho_px:
+        return None
+    ancho = ancho_mm
+    alto = ancho * alto_px / ancho_px
+    if alto > alto_max:
+        ancho = ancho * alto_max / alto
+        alto = alto_max
+    return (ancho, alto)
+
+
+def _preparar_sucesos(sucesos) -> list[dict]:
+    """Sucesos de una visita con sus fotos cargadas (chicas, 45 mm)."""
+    salida = []
+    for suceso in sucesos or []:
+        fotos = []
+        for foto in suceso.get("fotos") or []:
+            datos = db.obtener_imagen_suceso(foto["id"])
+            imagen = (datos or {}).get("imagen")
+            tam = _tamano_foto(imagen, 45.0, 62.0)
+            fotos.append({"orden": foto.get("orden", 1),
+                          "imagen": imagen if tam else None,
+                          "w": tam[0] if tam else 0,
+                          "h": tam[1] if tam else 0})
+        salida.append({"momento": suceso.get("momento") or "",
+                       "autor": suceso.get("autor") or "Autor",
+                       "texto": suceso.get("texto") or "",
+                       "fotos": fotos})
+    return salida
+
+
+def _alto_sucesos(pdf: _Reporte, sucesos: list, ancho: float) -> float:
+    """Alto del bloque de sucesos de una visita (0 si no hay)."""
+    if not sucesos:
+        return 0.0
+    alto = 4.5                       # etiqueta "Sucesos"
+    for suceso in sucesos:
+        linea = (f"{_hora_corta(suceso['momento'])} · "
+                 f"{suceso['autor']}: {suceso['texto']}")
+        alto += _alto_texto(pdf, linea, ancho - 4, 8.5, 4.2) + 0.8
+        for fila in _filas_fotos(suceso["fotos"]):
+            alto += max(max(f["h"], 10) for f in fila) + 4.3 + 1.5
+    return alto
+
+
+def _dibujar_sucesos(pdf: _Reporte, sucesos: list, x: float, y: float,
+                     ancho: float) -> float:
+    """Dibuja el hilo de sucesos debajo de la visita y devuelve el alto."""
+    if not sucesos:
+        return 0.0
+    pdf.set_xy(x, y)
+    pdf.set_font("helvetica", "B", 8.5)
+    pdf.set_text_color(*GRIS)
+    pdf.cell(ancho, 4.5, "Sucesos")
+    pdf.set_text_color(*TEXTO)
+    y += 4.5
+    for suceso in sucesos:
+        linea = (f"{_hora_corta(suceso['momento'])} · "
+                 f"{suceso['autor']}: {suceso['texto']}")
+        pdf.set_xy(x + 2, y)
+        pdf.set_font("helvetica", "", 8.5)
+        pdf.set_text_color(*TEXTO)
+        pdf.multi_cell(ancho - 4, 4.2, _texto_seguro(linea), align="L",
+                       new_x="LMARGIN", new_y="NEXT")
+        y = pdf.get_y() + 0.8
+        for fila in _filas_fotos(suceso["fotos"]):
+            alto_fila = max(max(f["h"], 10) for f in fila)
+            fx = x + 2
+            for foto in fila:
+                if foto["imagen"] is None:
+                    pdf.set_draw_color(*GRIS)
+                    pdf.set_line_width(0.2)
+                    pdf.rect(fx, y, 40, 10, style="D")
+                    pdf.set_xy(fx + 1.5, y + 3)
+                    pdf.set_font("helvetica", "I", 7.5)
+                    pdf.set_text_color(*GRIS)
+                    pdf.cell(37, 4, "foto no disponible")
+                    pdf.set_text_color(*TEXTO)
+                else:
+                    pdf.set_draw_color(*GRIS)
+                    pdf.set_line_width(0.2)
+                    pdf.rect(fx - 0.8, y - 0.8, foto["w"] + 1.6,
+                             foto["h"] + 1.6, style="D")
+                    try:
+                        pdf.image(io.BytesIO(foto["imagen"]), x=fx, y=y,
+                                  w=foto["w"])
+                    except Exception:
+                        pdf.set_xy(fx + 1.5, y + 3)
+                        pdf.set_font("helvetica", "I", 7.5)
+                        pdf.set_text_color(*GRIS)
+                        pdf.cell(37, 4, "foto no disponible")
+                        pdf.set_text_color(*TEXTO)
+                    pdf.set_xy(fx, y + foto["h"] + 1.0)
+                    pdf.set_font("helvetica", "", 8)
+                    pdf.set_text_color(*GRIS)
+                    pdf.cell(foto["w"], 4,
+                             _texto_seguro(f"Foto {foto['orden']}"))
+                    pdf.set_text_color(*TEXTO)
+                fx += 50
+            y += alto_fila + 4.3 + 1.5
+    return y
+
+
 def _alto_notas(pdf: _Reporte, notas: str, ancho: float) -> float:
     """Alto de la caja de notas (0 si no hay notas)."""
     notas = (notas or "").strip()
@@ -453,13 +569,14 @@ def _dibujar_notas(pdf: _Reporte, notas: str, x: float, y: float,
 
 
 def _medir_tarjeta(pdf: _Reporte, visita: dict, numero: str = "",
-                   recibos: list = None) -> dict:
+                   recibos: list = None, sucesos: list = None) -> dict:
     """Calcula las piezas y el alto de la tarjeta de una visita.
 
     Se mide antes de dibujar para saber si entra en lo que queda de
     página (nunca se parte una tarjeta entre dos páginas).
     """
     recibos = recibos or []
+    sucesos = _preparar_sucesos(sucesos)
     notas = (visita.get("notas") or "").strip()
     fotos = _preparar_fotos(recibos)
     filas_fotos = _filas_fotos(fotos)
@@ -472,13 +589,16 @@ def _medir_tarjeta(pdf: _Reporte, visita: dict, numero: str = "",
     alto_fotos = 0.0
     for fila in filas_fotos:
         alto_fotos += max(max(f["h"], 12) for f in fila) + 6.5 + 2.5
+    alto_sucesos = _alto_sucesos(pdf, sucesos, ancho_int)
     alto = (PADDING_TARJETA + alto_titulo + alto_sub + 1.5
             + (alto_notas + 2.0 if notas else 0.0) + alto_estado
-            + alto_fotos + PADDING_TARJETA - 2)
+            + alto_fotos + (alto_sucesos + 2.0 if sucesos else 0.0)
+            + PADDING_TARJETA - 2)
     return {
         "titulo": titulo, "notas": notas, "fotos": fotos,
         "filas_fotos": filas_fotos, "alto": alto, "ancho_int": ancho_int,
         "confirmada": bool(recibos), "recibos": recibos,
+        "sucesos": sucesos,
         "subtitulo": (f"{visita.get('hora_inicio', '--:--')}-"
                       f"{visita.get('hora_fin', '--:--')} · "
                       f"{db.minutos_visita(visita)} min · "
@@ -487,7 +607,7 @@ def _medir_tarjeta(pdf: _Reporte, visita: dict, numero: str = "",
 
 
 def _tarjeta_visita(pdf: _Reporte, visita: dict, numero: str = "",
-                    recibos: list = None) -> bool:
+                    recibos: list = None, sucesos: list = None) -> bool:
     """Dibuja la tarjeta completa de una visita, UNA sola vez.
 
     Encabezado (número + dirección), línea de horario, notas en caja,
@@ -495,13 +615,14 @@ def _tarjeta_visita(pdf: _Reporte, visita: dict, numero: str = "",
     entra en lo que queda de página, se pasa entera a la siguiente.
     Devuelve True si la visita está confirmada (tiene comprobantes).
     """
-    datos = _medir_tarjeta(pdf, visita, numero, recibos)
+    datos = _medir_tarjeta(pdf, visita, numero, recibos, sucesos)
     titulo = datos["titulo"]
     subtitulo = datos["subtitulo"]
     notas = datos["notas"]
     confirmada = datos["confirmada"]
     recibos = datos["recibos"]
     filas_fotos = datos["filas_fotos"]
+    sucesos = datos["sucesos"]
     ancho_int = datos["ancho_int"]
     alto_titulo = _alto_texto(pdf, titulo, ancho_int, 11, 5.4, "B")
 
@@ -587,6 +708,9 @@ def _tarjeta_visita(pdf: _Reporte, visita: dict, numero: str = "",
                 pdf.set_text_color(*TEXTO)
             x += 85
         y += alto_fila + 6.5 + 2.5
+
+    if sucesos:
+        y += _dibujar_sucesos(pdf, sucesos, x_txt, y, ancho_int) + 2.0
 
     pdf.set_xy(MARGEN_IZQ, y0 + datos["alto"] + 3.0)
     pdf.set_text_color(*TEXTO)
@@ -712,8 +836,15 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
     ruta = db.obtener_ruta_del_dia(merch_id, fecha)
     visitas = db.listar_visitas(ruta["id"]) if ruta else []
     recibos = db.recibos_por_visita([v["id"] for v in visitas])
+    sucesos = db.sucesos_por_visita([v["id"] for v in visitas])
     confirmadas = sum(1 for v in visitas if recibos.get(v["id"]))
 
+    declaradas = millas.get("millas_declaradas")
+    if declaradas is not None:
+        tarjeta_millas = (f"{declaradas:.1f} mi", "Millas del odómetro")
+    else:
+        tarjeta_millas = (f"{millas.get('millas_calle', 0.0):.1f} mi",
+                          "Millas por calle")
     _tarjetas(pdf, [
         (_hora_corta(jornada["entrada"]["momento"])
          if jornada["entrada"] else "--:--", "Entrada"),
@@ -721,19 +852,30 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
          if jornada["salida"] else "--:--", "Salida"),
         (_horas_minutos(jornada["minutos"]), "Horas trabajadas"),
         (str(len(visitas)), "Tiendas visitadas"),
-        (f"{millas.get('millas_oficiales', 0.0):.1f} mi", "Millas oficiales"),
+        tarjeta_millas,
         (f"{millas.get('millas_estimadas', 0.0):.1f} mi", "Millas estimadas"),
         (f"{confirmadas} de {len(visitas)}", "Comprobantes confirmados"),
     ], por_fila=4)
 
     if jornada["hay"] and jornada["abierta"]:
         _nota(pdf, "Jornada abierta: falta el clock out.")
+    for _punto, _etiqueta in ((jornada["entrada"], "Entrada"),
+                              (jornada["salida"], "Salida")):
+        if _punto and _punto.get("lat") is not None:
+            precision = _punto.get("precision_m")
+            texto = (f"{_etiqueta}: {_hora_corta(_punto['momento'])} · GPS "
+                     f"{_punto['lat']:.5f}, {_punto['lon']:.5f}")
+            if precision is not None:
+                texto += f" · precisión {float(precision):.0f} m"
+            _nota(pdf, texto)
 
     _seccion(pdf, "Recorrido del día")
     _tabla_recorrido(pdf, millas)
 
     if ruta is not None:
-        _seccion(pdf, f"Ruta asignada ({len(ruta.get('tiendas', []))} tiendas)")
+        _seccion(pdf, "Ruta asignada ("
+                       f"{len(ruta.get('tiendas', []))} "
+                       f"{'tienda' if len(ruta.get('tiendas', [])) == 1 else 'tiendas'})")
         _ruta_asignada(pdf, ruta)
     elif not millas.get("llegadas"):
         _nota(pdf, "Sin ruta asignada para este día.")
@@ -744,7 +886,8 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
         primera = visitas[0]
         alto_primera = _medir_tarjeta(
             pdf, primera, mapa.get(primera.get("tienda"), ""),
-            recibos.get(primera["id"], []))["alto"]
+            recibos.get(primera["id"], []),
+            sucesos.get(primera["id"], []))["alto"]
     _seccion(pdf, f"Visitas y comprobantes ({len(visitas)})",
              alto_despues=alto_primera)
     if not visitas:
@@ -752,7 +895,8 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
                  estilo="I")
     for v in visitas:
         _tarjeta_visita(pdf, v, mapa.get(v.get("tienda"), ""),
-                        recibos.get(v["id"], []))
+                        recibos.get(v["id"], []),
+                        sucesos.get(v["id"], []))
 
     incidencias = []
     for v in visitas:
@@ -829,10 +973,11 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
     for fila in filas:
         millas = db.millas_del_dia(merch_id, fila["fecha"])
         recibos = db.recibos_por_visita([v["id"] for v in fila["visitas"]])
+        sucesos = db.sucesos_por_visita([v["id"] for v in fila["visitas"]])
         confirmadas = sum(1 for v in fila["visitas"]
                           if recibos.get(v["id"]))
         dias.append({"fila": fila, "millas": millas, "recibos": recibos,
-                     "confirmadas": confirmadas})
+                     "sucesos": sucesos, "confirmadas": confirmadas})
         total_min += fila["minutos"]
         total_visitas += len(fila["visitas"])
         total_confirmadas += confirmadas
@@ -873,14 +1018,16 @@ def generar_reporte_periodo(merch_id: int, desde: str, hasta: str) -> bytes:
             primera = fila["visitas"][0]
             alto_despues += _medir_tarjeta(
                 pdf, primera, mapa.get(primera.get("tienda"), ""),
-                d["recibos"].get(primera["id"], []))["alto"]
+                d["recibos"].get(primera["id"], []),
+                d["sucesos"].get(primera["id"], []))["alto"]
         _seccion(pdf, fila["fecha"], alto_despues=alto_despues)
         _tabla_recorrido(pdf, d["millas"])
         if fila["visitas"]:
             pdf.ln(1.5)
             for v in fila["visitas"]:
                 _tarjeta_visita(pdf, v, mapa.get(v.get("tienda"), ""),
-                                d["recibos"].get(v["id"], []))
+                                d["recibos"].get(v["id"], []),
+                                d["sucesos"].get(v["id"], []))
         else:
             _nota(pdf, "Día con actividad pero sin visitas registradas.")
 
