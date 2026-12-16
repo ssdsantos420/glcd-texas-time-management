@@ -60,10 +60,10 @@ def _bloque_jornada(pdf: FPDF, merch_id: int, fecha: str) -> None:
 
 def _bloque_recorrido(pdf: FPDF, millas: dict,
                       titulo: str = "Recorrido del dia") -> None:
-    """Llegadas del día, tramos en millas y total (dos números rotulados).
+    """Llegadas, tramos medidos por calle y las tres cifras del dia.
 
-    Nunca se presenta como odómetro: es una estimación geográfica entre
-    los puntos que confirmó la persona.
+    El odometro declarado, si existe, es la cifra oficial; el calculado se
+    muestra al lado. Nunca se presenta como odometro del vehiculo.
     """
     pdf.ln(2)
     pdf.set_font("helvetica", "B", 12)
@@ -75,20 +75,46 @@ def _bloque_recorrido(pdf: FPDF, millas: dict,
         return
     pdf.set_font("helvetica", "", 9)
     for tramo in millas["tramos"]:
+        etiqueta = db.ETIQUETAS_METODO.get(tramo["metodo"], "")
         aviso = "" if tramo["confiable"] else "  (poco confiable)"
         pdf.cell(0, 6,
-                 f"  {tramo['hasta']}: {tramo['millas']:.1f} mi -> "
-                 f"acumulado {tramo['acumulado']:.1f} mi{aviso}",
+                 f"  {tramo['hasta']}: {tramo['millas']:.1f} mi "
+                 f"[{etiqueta}] -> acumulado {tramo['acumulado']:.1f} mi"
+                 f"{aviso}", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("helvetica", "B", 10)
+    pdf.cell(0, 7, "Cifras del dia:", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+    if millas.get("millas_declaradas") is not None:
+        pdf.cell(0, 6,
+                 f"  Millas declaradas (odometro): "
+                 f"{millas['millas_declaradas']:.1f} mi  <- cifra oficial",
                  new_x="LMARGIN", new_y="NEXT")
+    else:
+        pdf.cell(0, 6, "  Millas declaradas (odometro): sin declarar",
+                 new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6,
+             f"  Millas calculadas por calle: "
+             f"{millas.get('millas_calle', 0.0):.1f} mi",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6,
+             f"  Tramo recto (referencia): "
+             f"{millas.get('millas_recto', 0.0):.1f} mi",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6,
+             f"  Tramos estimados: {millas.get('tramos_estimados', 0)} "
+             f"de {millas.get('tramos_total', len(millas['tramos']))} "
+             f"({millas.get('millas_estimadas', 0.0):.1f} mi con respaldo)",
+             new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("helvetica", "B", 10)
     pdf.cell(0, 7,
-             f"Total del dia: {millas['millas_directas']:.1f} mi directas  |  "
-             f"{millas['millas_estimadas']:.1f} mi estimadas de manejo "
-             f"(factor {millas['factor_ruta']:.2f})",
+             f"  Total oficial del dia: "
+             f"{millas.get('millas_oficiales', 0.0):.1f} mi",
              new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("helvetica", "I", 8)
-    pdf.cell(0, 5, "Estimacion geografica entre los puntos del dia; no es "
-                   "el odometro del vehiculo.", new_x="LMARGIN",
+    pdf.cell(0, 5, "Las millas calculadas provienen de la ruta de calle "
+                   "entre los puntos registrados. No reemplazan al "
+                   "odometro del vehiculo.", new_x="LMARGIN",
              new_y="NEXT")
     for aviso in millas["avisos"]:
         pdf.cell(0, 5, "  * " + aviso, new_x="LMARGIN", new_y="NEXT")
@@ -435,4 +461,178 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
     pdf.set_font("helvetica", "I", 9)
     pdf.cell(0, 6, "Generado automaticamente por el sistema de "
                    "merchandising.", new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+# ------------------------------------------------ créditos de tienda
+def _texto_monto(monto) -> str:
+    """'$1,250.00' o '' cuando el recibo no trae monto."""
+    if monto is None:
+        return ""
+    return f"${monto:,.2f}"
+
+
+def _etiqueta_estado(estado: str) -> str:
+    return db.ETIQUETAS_ESTADO_CREDITO.get(estado, estado)
+
+
+def _recortar(texto, largo: int) -> str:
+    texto = str(texto or "")
+    return texto if len(texto) <= largo else texto[:largo - 1] + "."
+
+
+def creditos_a_csv(creditos: list[dict]) -> bytes:
+    """CSV del listado filtrado (UTF-8 con BOM: Excel muestra bien acentos)."""
+    import csv
+
+    salida = io.StringIO()
+    campos = ["Fecha", "Tienda", "Recibo", "Motivo", "Cajas", "Monto",
+              "Estado", "Descripcion", "Notas"]
+    escritor = csv.DictWriter(salida, fieldnames=campos,
+                              lineterminator="\r\n")
+    escritor.writeheader()
+    for c in creditos:
+        escritor.writerow({
+            "Fecha": c["fecha"],
+            "Tienda": c["tienda"],
+            "Recibo": c.get("numero_recibo") or "",
+            "Motivo": c["motivo"],
+            "Cajas": c["cajas"],
+            "Monto": ("" if c.get("monto") is None
+                      else f"{c['monto']:.2f}"),
+            "Estado": _etiqueta_estado(c["estado"]),
+            "Descripcion": c.get("descripcion") or "",
+            "Notas": c.get("notas") or "",
+        })
+    return b"\xef\xbb\xbf" + salida.getvalue().encode("utf-8")
+
+
+def _tabla_creditos(pdf: FPDF, creditos: list[dict]) -> None:
+    """Tabla: fecha, tienda, recibo, motivo, cajas y monto (si hay)."""
+    hay_montos = any(c.get("monto") is not None for c in creditos)
+    anchos = [22, 48, 30, 24, 14]
+    titulos = ["Fecha", "Tienda", "Recibo", "Motivo", "Cajas"]
+    if hay_montos:
+        anchos.append(22)
+        titulos.append("Monto")
+    pdf.set_font("helvetica", "B", 9)
+    for ancho, titulo in zip(anchos, titulos):
+        pdf.cell(ancho, 6, titulo)
+    pdf.ln(6)
+    pdf.set_font("helvetica", "", 9)
+    for c in creditos:
+        valores = [_recortar(c["fecha"], 10), _recortar(c["tienda"], 30),
+                   _recortar(c.get("numero_recibo") or "-", 20),
+                   _recortar(c["motivo"], 14), str(c["cajas"])]
+        if hay_montos:
+            valores.append(_texto_monto(c.get("monto")))
+        for ancho, valor in zip(anchos, valores):
+            pdf.cell(ancho, 6, valor)
+        pdf.ln(6)
+
+
+def generar_reporte_creditos(desde: str, hasta: str, estado: str = None,
+                             tienda: str = None) -> bytes:
+    """PDF de créditos del período: totales, tabla y fotos de los recibos.
+
+    El monto es opcional: si ningún recibo del período trae monto, no se
+    muestra la columna ni el total en dinero (solo cajas).
+    """
+    creditos = db.listar_creditos(estado=estado, tienda=tienda,
+                                  desde=desde, hasta=hasta)
+    totales = db.totales_creditos(estado=estado, tienda=tienda,
+                                  desde=desde, hasta=hasta)
+    ordenados = sorted(creditos, key=lambda c: (c["fecha"], c["id"]))
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("helvetica", "B", 15)
+    pdf.cell(0, 10, "Creditos de tienda", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 11)
+    pdf.cell(0, 7, f"Periodo: {desde} a {hasta}", new_x="LMARGIN",
+             new_y="NEXT")
+    filtros = []
+    if estado:
+        filtros.append("estado: " + _etiqueta_estado(estado))
+    if tienda:
+        filtros.append("tienda: " + tienda)
+    if filtros:
+        pdf.cell(0, 7, "Filtros: " + " | ".join(filtros), new_x="LMARGIN",
+                 new_y="NEXT")
+    pdf.ln(2)
+
+    pdf.set_font("helvetica", "B", 12)
+    pdf.cell(0, 8, "Totales por estado", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+    for clave in db.ESTADOS_CREDITO:
+        pdf.cell(0, 6,
+                 f"  {_etiqueta_estado(clave)}: "
+                 f"{totales['por_estado'].get(clave, 0)} cajas",
+                 new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "B", 10)
+    pdf.cell(0, 7, f"Total de cajas: {totales['cajas_total']}",
+             new_x="LMARGIN", new_y="NEXT")
+    if totales["hay_montos"]:
+        pdf.cell(0, 7,
+                 f"Total en dinero: {_texto_monto(totales['monto_total'])} "
+                 f"({totales['con_monto']} recibo(s) con monto)",
+                 new_x="LMARGIN", new_y="NEXT")
+    else:
+        pdf.set_font("helvetica", "I", 9)
+        pdf.cell(0, 6, "Los recibos de este periodo no traen monto cargado: "
+                       "se informan solo cajas.", new_x="LMARGIN",
+                 new_y="NEXT")
+    pdf.ln(3)
+
+    if not ordenados:
+        pdf.set_font("helvetica", "", 11)
+        pdf.cell(0, 7, "Sin creditos en el periodo.", new_x="LMARGIN",
+                 new_y="NEXT")
+        return bytes(pdf.output())
+
+    pdf.set_font("helvetica", "B", 12)
+    pdf.cell(0, 8, f"Detalle ({len(ordenados)} creditos)",
+             new_x="LMARGIN", new_y="NEXT")
+    _tabla_creditos(pdf, ordenados)
+    pdf.ln(2)
+
+    fotos = db.fotos_por_credito([c["id"] for c in ordenados])
+    if any(fotos.get(c["id"]) for c in ordenados):
+        pdf.set_font("helvetica", "B", 12)
+        pdf.cell(0, 8, "Fotos de los recibos", new_x="LMARGIN",
+                 new_y="NEXT")
+        for c in ordenados:
+            lista = fotos.get(c["id"]) or []
+            if not lista:
+                continue
+            pdf.set_font("helvetica", "B", 10)
+            pdf.cell(0, 6,
+                     f"{c['fecha']} - {c['tienda']} ({c['cajas']} cajas)",
+                     new_x="LMARGIN", new_y="NEXT")
+            for foto in lista:
+                datos = db.obtener_imagen_credito(foto["id"])
+                if not datos or not datos.get("imagen"):
+                    _texto_aviso(pdf, "foto no disponible")
+                    continue
+                pdf.set_font("helvetica", "", 9)
+                pdf.cell(0, 5, f"  Foto {foto.get('orden', 1)}",
+                         new_x="LMARGIN", new_y="NEXT")
+                try:
+                    pdf.image(io.BytesIO(datos["imagen"]),
+                              w=ANCHO_FOTO_RECIBO)
+                    pdf.ln(2)
+                except Exception:
+                    _texto_aviso(pdf, "foto no disponible")
+        pdf.set_font("helvetica", "", 10)
+
+    pdf.ln(2)
+    pdf.set_font("helvetica", "B", 11)
+    pie = f"Total de cajas: {totales['cajas_total']}"
+    if totales["hay_montos"]:
+        pie += f"  |  Total en dinero: {_texto_monto(totales['monto_total'])}"
+    pdf.cell(0, 7, pie, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "I", 8)
+    pdf.cell(0, 5, "El monto es el que figura en el recibo de la tienda; "
+                   "puede faltar.", new_x="LMARGIN", new_y="NEXT")
     return bytes(pdf.output())

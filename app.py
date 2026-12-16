@@ -13,7 +13,8 @@ import database as db
 import imagenes
 import importar_rutas
 from pdf_report import (generar_reporte_dia, generar_reporte_periodo,
-                        resumen_periodo)
+                        resumen_periodo, generar_reporte_creditos,
+                        creditos_a_csv)
 
 def _icono_de_pagina():
     """Ícono propio si existe el archivo; si no, el emoji de siempre.
@@ -674,6 +675,407 @@ def historial_kpis(dias: int = 14) -> pd.DataFrame:
     })
 
 
+# ------------------------------------------------- créditos de tienda (B4)
+ETIQUETAS_MOTIVO = {
+    "vencido": "Vencido",
+    "planograma": "Salió del planograma",
+    "otro": "Otro",
+}
+
+
+def _limpiar_foto_pendiente(clave: str) -> None:
+    """Vacía la foto del helper capturar_foto.
+
+    Se llama ANTES de volver a crear los widgets (después de guardar), que
+    es el único momento en que Streamlit deja tocar sus claves.
+    """
+    for prefijo in ("modo_", "up_", "cam_"):
+        st.session_state.pop(prefijo + clave, None)
+
+
+def _etiqueta_credito(c: dict) -> str:
+    """Texto de una opción del selector de créditos."""
+    texto = f"{c['fecha']} · {c['tienda']} · {c['cajas']} cajas"
+    if c.get("numero_recibo"):
+        texto += f" · recibo {c['numero_recibo']}"
+    return texto
+
+
+# ------------------------------------------ millas del día (B3.1)
+def _form_millas(uid: int, fecha: str, clave: str) -> None:
+    """Cifras del día, botón para medir tramos y odómetro declarado.
+
+    Lo usan el merchandiser (su día) y el administrador (desde Reportes).
+    Los tramos ya medidos por calle no se recalculan nunca.
+    """
+    millas = db.millas_del_dia(uid, fecha)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Por calle", f"{millas['millas_calle']:.1f} mi")
+    c2.metric("Estimadas", f"{millas['millas_estimadas']:.1f} mi",
+              help=f"{millas['tramos_estimados']} de "
+                   f"{millas['tramos_total']} tramos sin medición real "
+                   "(respaldo: línea recta x1.3).")
+    c3.metric("Oficial del día", f"{millas['millas_oficiales']:.1f} mi")
+    if millas["millas_declaradas"] is not None:
+        st.caption(f"Odómetro declarado: "
+                   f"{millas['millas_declaradas']:.1f} mi - es la cifra "
+                   "oficial del reporte.")
+    for aviso in millas["avisos"]:
+        st.caption("· " + aviso)
+    if st.button("Calcular distancia del día", width="stretch",
+                 key=f"btn_distancias_{clave}"):
+        resultado = db.recalcular_tramos_del_dia(uid, fecha)
+        medidos = resultado.get(db.METODO_CALLE, 0)
+        estimados = resultado.get(db.METODO_RECTO, 0)
+        if not medidos and not estimados:
+            st.info("Todos los tramos ya estaban medidos: no se recalculó "
+                    "nada.")
+        else:
+            st.success(f"Medidos por calle: {medidos} · todavía estimados: "
+                       f"{estimados}.")
+            st.rerun()
+    ajuste = millas.get("ajuste") or {}
+    valor_actual = ajuste.get("millas_odometro")
+    with st.form(f"form_millas_{clave}"):
+        valor = st.text_input(
+            "Millas del odómetro (opcional)",
+            value="" if valor_actual is None else str(valor_actual),
+            key=f"odometro_{clave}")
+        nota = st.text_input("Nota (por qué se corrige)",
+                             value=ajuste.get("nota") or "",
+                             key=f"odometro_nota_{clave}")
+        if st.form_submit_button("Guardar odómetro"):
+            try:
+                db.guardar_ajuste_millas(uid, fecha, valor, nota)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.success("Odómetro guardado: ahora es la cifra oficial.")
+                st.rerun()
+
+
+def panel_creditos(yo: dict) -> None:
+    """Pestaña Créditos (bloque 4, etapa A).
+
+    Inventario rápido de las cajas que ya están en casa: formulario corto
+    que se limpia al guardar, resumen por estado, lista con filtros y
+    descarga en PDF/CSV para reclamar a GLCD.
+    """
+    st.subheader("Créditos de tienda")
+    st.caption("Mercancía que salió de la tienda por vencimiento o cambio "
+               "de planograma. GLCD es responsable y la tienda entrega un "
+               "recibo de crédito. El monto es opcional: hay recibos que "
+               "solo traen cajas y producto.")
+
+    totales = db.totales_creditos()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("En casa (cajas)", totales["por_estado"]["en_casa"])
+    c2.metric("Entregado a GLCD", totales["por_estado"]["entregado_glcd"])
+    c3.metric("Acreditado", totales["por_estado"]["acreditado"])
+    c4.metric("Total de cajas", totales["cajas_total"])
+    if totales["hay_montos"]:
+        st.metric("Total en dinero", f"${totales['monto_total']:,.2f}",
+                  help="Suma de los montos que traen los recibos cargados.")
+    else:
+        st.caption("Todavía no hay montos cargados: los totales son solo "
+                   "cajas.")
+
+    # --- carga rápida --------------------------------------------------
+    st.markdown("**Carga rápida**")
+    if st.session_state.pop("_credito_guardado", False):
+        for clave in ("cred_tienda", "cred_cajas", "cred_desc", "cred_recibo",
+                      "cred_monto", "cred_notas"):
+            st.session_state.pop(clave, None)
+        _limpiar_foto_pendiente("credito")
+    if st.session_state.pop("_foto_credito_guardada", False):
+        _limpiar_foto_pendiente("credito_edit")
+    if st.session_state.get("credito_ultimo"):
+        st.success(f"Último crédito cargado: "
+                   f"{st.session_state['credito_ultimo']}")
+    if st.session_state.get("credito_aviso"):
+        st.warning(st.session_state.pop("credito_aviso"))
+
+    fecha_carga = st.date_input(
+        "Fecha del crédito",
+        value=datetime.strptime(db.hoy(), "%Y-%m-%d").date(),
+        key="cred_fecha",
+        help="Puede ser una fecha pasada: es la carga de cajas que ya "
+             "están en casa.")
+    col_t, col_c = st.columns([2, 1])
+    tienda = col_t.text_input("Tienda", key="cred_tienda",
+                              placeholder="Número o nombre: 6742")
+    cajas = col_c.number_input("Cajas", min_value=1, step=1, value=1,
+                               key="cred_cajas")
+    descripcion = st.text_input("Qué trae (opcional)", key="cred_desc",
+                                placeholder="Ej.: 3 cajas de té Tadín")
+    col_m, col_r, col_mo = st.columns(3)
+    motivo = col_m.selectbox("Motivo", list(db.MOTIVOS_CREDITO),
+                             format_func=lambda m: ETIQUETAS_MOTIVO.get(m, m),
+                             key="cred_motivo")
+    numero_recibo = col_r.text_input("N° de recibo (opcional)",
+                                     key="cred_recibo")
+    monto = col_mo.text_input("Monto (si el recibo lo trae)",
+                              key="cred_monto", placeholder="125.50")
+    notas = st.text_input("Notas (opcional)", key="cred_notas")
+    foto = capturar_foto("Foto del recibo (opcional)", "credito")
+    if st.button("Agregar crédito", type="primary", width="stretch",
+                 key="btn_agregar_credito"):
+        try:
+            cid = db.crear_credito(
+                yo["id"], fecha_carga.isoformat(), tienda, int(cajas),
+                motivo=motivo, numero_recibo=numero_recibo,
+                descripcion=descripcion, monto=monto, notas=notas)
+        except Exception as exc:
+            st.error(f"No se pudo guardar el crédito: {exc}")
+        else:
+            if foto is not None:
+                try:
+                    db.crear_foto_credito(
+                        cid, imagenes.comprimir_recibo(foto.getvalue()))
+                except Exception as exc:
+                    st.session_state["credito_aviso"] = (
+                        "El crédito se guardó, pero la foto falló: "
+                        f"{exc}")
+            st.session_state["credito_ultimo"] = (
+                f"{int(cajas)} cajas en {tienda.strip()}")
+            st.session_state["_credito_guardado"] = True
+            st.rerun()
+
+    # --- lista con filtros ---------------------------------------------
+    st.divider()
+    st.markdown("**Lista de créditos**")
+    f1, f2 = st.columns(2)
+    filtro_estado = f1.selectbox(
+        "Estado", ["Todos"] + list(db.ESTADOS_CREDITO),
+        format_func=lambda e: "Todos" if e == "Todos"
+        else db.ETIQUETAS_ESTADO_CREDITO.get(e, e), key="fil_cred_estado")
+    filtro_tienda = f2.selectbox(
+        "Tienda", ["Todas"] + db.tiendas_de_creditos(), key="fil_cred_tienda")
+    desde_dt, hasta_dt = selector_periodo("creditos")
+    desde, hasta = desde_dt.isoformat(), hasta_dt.isoformat()
+    estado_f = None if filtro_estado == "Todos" else filtro_estado
+    tienda_f = None if filtro_tienda == "Todas" else filtro_tienda
+    filas = db.listar_creditos(estado=estado_f, tienda=tienda_f,
+                               desde=desde, hasta=hasta)
+    tot = db.totales_creditos(estado=estado_f, tienda=tienda_f,
+                              desde=desde, hasta=hasta)
+    resumen = f"{len(filas)} crédito(s) · {tot['cajas_total']} cajas"
+    if tot["hay_montos"]:
+        resumen += f" · ${tot['monto_total']:,.2f}"
+    st.caption(resumen)
+    if not filas:
+        st.info("No hay créditos con ese filtro.")
+        return
+
+    st.dataframe(pd.DataFrame([{
+        "Fecha": c["fecha"],
+        "Tienda": c["tienda"],
+        "Recibo": c.get("numero_recibo") or "",
+        "Motivo": ETIQUETAS_MOTIVO.get(c["motivo"], c["motivo"]),
+        "Cajas": c["cajas"],
+        "Monto": ("" if c.get("monto") is None else f"${c['monto']:,.2f}"),
+        "Estado": db.ETIQUETAS_ESTADO_CREDITO.get(c["estado"], c["estado"]),
+    } for c in filas]), hide_index=True, width="stretch")
+
+    gestion = st.selectbox("Crédito a gestionar", filas,
+                           format_func=_etiqueta_credito, key="cred_gestion")
+    fotos = db.listar_fotos_credito(gestion["id"])
+    col_e, col_f = st.columns(2)
+    posicion = (list(db.ESTADOS_CREDITO).index(gestion["estado"])
+                if gestion["estado"] in db.ESTADOS_CREDITO else 0)
+    nuevo_estado = col_e.selectbox(
+        "Cambiar estado", list(db.ESTADOS_CREDITO), index=posicion,
+        format_func=lambda e: db.ETIQUETAS_ESTADO_CREDITO.get(e, e),
+        key="cred_estado")
+    if col_e.button("Guardar estado", key="btn_cambiar_estado",
+                    width="stretch"):
+        try:
+            db.cambiar_estado_credito(gestion["id"], nuevo_estado)
+        except Exception as exc:
+            st.error(f"No se pudo cambiar el estado: {exc}")
+        else:
+            st.rerun()
+    with col_f:
+        st.caption(f"Fotos del recibo: {len(fotos)}")
+        if fotos and st.checkbox("Ver fotos", key="ver_fotos_credito"):
+            for f in fotos:
+                datos = db.obtener_imagen_credito(f["id"])
+                if datos:
+                    st.image(datos["imagen"], width=180,
+                             caption=f"Foto {f['orden']}")
+                if st.button(f"Quitar foto {f['orden']}",
+                             key=f"quitar_foto_credito_{f['id']}"):
+                    db.eliminar_foto_credito(f["id"])
+                    st.rerun()
+
+    foto_extra = capturar_foto("Agregar foto al crédito", "credito_edit")
+    if st.button("Agregar foto", key="btn_foto_credito", width="stretch"):
+        if foto_extra is None:
+            st.error("Toma o sube la foto del recibo primero.")
+        else:
+            try:
+                db.crear_foto_credito(
+                    gestion["id"],
+                    imagenes.comprimir_recibo(foto_extra.getvalue()))
+            except Exception as exc:
+                st.error(f"No se pudo guardar la foto: {exc}")
+            else:
+                st.session_state["_foto_credito_guardada"] = True
+                st.rerun()
+
+    with st.expander("Borrar este crédito"):
+        confirmar = st.checkbox(
+            "Confirmo borrar el crédito y sus fotos",
+            key=f"conf_borrar_credito_{gestion['id']}")
+        if st.button("Borrar crédito", disabled=not confirmar,
+                     key=f"borrar_credito_{gestion['id']}",
+                     width="stretch"):
+            try:
+                db.eliminar_credito(gestion["id"])
+            except Exception as exc:
+                st.error(f"No se pudo borrar: {exc}")
+            else:
+                st.rerun()
+
+    # --- descargas del filtro -------------------------------------------
+    col_p, col_c = st.columns(2)
+    try:
+        pdf = generar_reporte_creditos(desde, hasta, estado=estado_f,
+                                       tienda=tienda_f)
+    except Exception as exc:
+        col_p.error(f"No se pudo generar el PDF: {exc}")
+    else:
+        col_p.download_button(
+            "⬇️ PDF de créditos", data=pdf,
+            file_name=f"creditos_{desde}_a_{hasta}.pdf",
+            mime="application/pdf", width="stretch", key="dl_cred_pdf")
+    col_c.download_button(
+        "⬇️ CSV de créditos", data=creditos_a_csv(filas),
+        file_name=f"creditos_{desde}_a_{hasta}.csv", mime="text/csv",
+        width="stretch", key="dl_cred_csv")
+
+
+def bloque_credito_tienda(yo: dict, ruta) -> None:
+    """Etapa B: el merchandiser registra el crédito desde la tienda.
+
+    Va antes de llevarse las cajas al storage: la tienda entrega el recibo
+    y acá queda con foto, cajas y motivo. La tienda se precarga con la ruta
+    del día (la última que visitó o la primera de la ruta).
+    """
+    st.subheader("Crédito de tienda")
+    st.caption("Mercancía vencida o fuera de planograma que la tienda "
+               "entrega con su recibo. Registralo antes de llevarte las "
+               "cajas al storage.")
+
+    if st.session_state.pop("_credito_tienda_guardado", False):
+        for clave in ("cred_tiendas_recibo", "cred_tiendas_cajas",
+                      "cred_tiendas_desc", "cred_tiendas_monto",
+                      "cred_tiendas_notas"):
+            st.session_state.pop(clave, None)
+        st.session_state["creditos_tienda_fotos"] = []
+        _limpiar_foto_pendiente("credito_tienda")
+    if st.session_state.get("credito_tienda_msg"):
+        st.success(st.session_state["credito_tienda_msg"])
+
+    tiendas_ruta = list(ruta["tiendas"]) if ruta else []
+    visitas_hoy = db.listar_visitas(ruta["id"]) if ruta else []
+    sugerida = (visitas_hoy[-1]["tienda"] if visitas_hoy
+                else (tiendas_ruta[0] if tiendas_ruta else ""))
+    opciones = tiendas_ruta + ["Otra tienda…"]
+    indice = opciones.index(sugerida) if sugerida in opciones else 0
+    eleccion = st.selectbox("Tienda", opciones, index=indice,
+                            key="cred_tienda_elegida")
+    if eleccion == "Otra tienda…":
+        tienda = st.text_input("Nombre o número de la tienda",
+                               key="cred_tienda_otra")
+    else:
+        tienda = eleccion
+    c1, c2 = st.columns([2, 1])
+    numero_recibo = c1.text_input("N° de recibo (opcional)",
+                                  key="cred_tiendas_recibo")
+    cajas = c2.number_input("Cajas", min_value=1, step=1, value=1,
+                            key="cred_tiendas_cajas")
+    descripcion = st.text_input("Qué trae (opcional)",
+                                key="cred_tiendas_desc")
+    c3, c4 = st.columns(2)
+    motivo = c3.selectbox("Motivo", list(db.MOTIVOS_CREDITO),
+                          format_func=lambda m: ETIQUETAS_MOTIVO.get(m, m),
+                          key="cred_tiendas_motivo")
+    monto = c4.text_input("Monto (si el recibo lo trae)",
+                          key="cred_tiendas_monto", placeholder="125.50")
+
+    # Fotos del recibo: se juntan antes de guardar (varias hojas).
+    fotos = st.session_state.setdefault("creditos_tienda_fotos", [])
+    foto = capturar_foto("Foto del recibo", "credito_tienda")
+    if st.button("Agregar foto del recibo", key="btn_foto_credito_tienda",
+                 width="stretch"):
+        if foto is None:
+            st.error("Toma o sube la foto del recibo primero.")
+        else:
+            try:
+                fotos.append(imagenes.comprimir_recibo(foto.getvalue()))
+            except Exception as exc:
+                st.error(f"No se pudo preparar la foto: {exc}")
+            else:
+                st.session_state["creditos_tienda_fotos"] = fotos
+                st.rerun()
+    if fotos:
+        st.caption(f"{len(fotos)} foto(s) listas para este crédito.")
+        columnas = st.columns(min(len(fotos), 3))
+        for i, datos in enumerate(fotos):
+            with columnas[i % len(columnas)]:
+                st.image(datos, width=140)
+                if st.button("Quitar", key=f"quitar_foto_tienda_{i}",
+                             width="stretch"):
+                    fotos.pop(i)
+                    st.session_state["creditos_tienda_fotos"] = fotos
+                    st.rerun()
+
+    if st.button("Registrar crédito", type="primary", width="stretch",
+                 key="btn_credito_tienda"):
+        try:
+            cid = db.crear_credito(
+                yo["id"], db.hoy(), tienda, int(cajas), motivo=motivo,
+                numero_recibo=numero_recibo, descripcion=descripcion,
+                monto=monto)
+        except Exception as exc:
+            st.error(f"No se pudo registrar el crédito: {exc}")
+        else:
+            guardadas = 0
+            for datos in fotos:
+                try:
+                    db.crear_foto_credito(cid, datos)
+                    guardadas += 1
+                except Exception as exc:
+                    st.error("El crédito se guardó, pero una foto falló: "
+                             f"{exc}")
+            st.session_state["credito_tienda_msg"] = (
+                f"Crédito registrado: {int(cajas)} cajas en {tienda} "
+                f"({guardadas} foto(s)).")
+            st.session_state["_credito_tienda_guardado"] = True
+            st.rerun()
+
+    propios = db.listar_creditos(uid=yo["id"], desde=db.hoy(),
+                                 hasta=db.hoy())
+    if propios:
+        total = db.totales_creditos(uid=yo["id"], desde=db.hoy(),
+                                    hasta=db.hoy())
+        resumen = f"{total['cajas_total']} cajas en {len(propios)} crédito(s)"
+        if total["hay_montos"]:
+            resumen += f" · ${total['monto_total']:,.2f}"
+        with st.expander(f"Mis créditos de hoy ({len(propios)})"):
+            st.dataframe(pd.DataFrame([{
+                "Hora": (c["momento"] or "")[11:16],
+                "Tienda": c["tienda"],
+                "Recibo": c.get("numero_recibo") or "",
+                "Motivo": ETIQUETAS_MOTIVO.get(c["motivo"], c["motivo"]),
+                "Cajas": c["cajas"],
+                "Monto": ("" if c.get("monto") is None
+                          else f"${c['monto']:,.2f}"),
+            } for c in propios]), hide_index=True, width="stretch")
+            st.caption(resumen)
+
+
 def vista_admin(yo: dict) -> None:
     st.title(f"Hola, {yo['nombre']}")
     hoy = db.hoy()
@@ -685,10 +1087,10 @@ def vista_admin(yo: dict) -> None:
     c3.metric("Pendientes", k["pendientes"])
     c4.metric("Fecha", hoy)
 
-    (pestaña_kpis, pestaña1, pestaña2, pestaña3, pestaña4,
+    (pestaña_kpis, pestaña_creditos, pestaña1, pestaña2, pestaña3, pestaña4,
      pestaña5) = st.tabs(
-        ["Resumen", "Rutas", "Usuarios", "Incidencias", "Reportes",
-         "📍 Ubicaciones"])
+        ["Resumen", "Créditos", "Rutas", "Usuarios", "Incidencias",
+         "Reportes", "📍 Ubicaciones"])
 
     # ------------------------------------------------ KPIs con gráficas
     with pestaña_kpis:
@@ -706,6 +1108,10 @@ def vista_admin(yo: dict) -> None:
             if not tipos.empty:
                 st.subheader("Incidencias por tipo (últimos 14 días)")
                 st.bar_chart(tipos)
+
+    # ------------------------------------------------------ créditos
+    with pestaña_creditos:
+        panel_creditos(yo)
 
     # --------------------------------------------------------- rutas
     with pestaña1:
@@ -911,7 +1317,10 @@ def vista_admin(yo: dict) -> None:
                 fecha_sel = st.date_input(
                     "Fecha del reporte (hoy o días anteriores)",
                     value=hoy_dt, max_value=hoy_dt)
-                bloque_reporte(m["id"], fecha_sel.strftime("%Y-%m-%d"))
+                dia_rep = fecha_sel.strftime("%Y-%m-%d")
+                with st.expander("Millas del día: calcular y odómetro"):
+                    _form_millas(m["id"], dia_rep, clave="admin")
+                bloque_reporte(m["id"], dia_rep)
             else:
                 desde, hasta = selector_periodo("admin")
                 bloque_periodo(m["id"], desde, hasta, clave="admin")
@@ -1035,8 +1444,11 @@ def vista_merch(yo: dict) -> None:
             ultimo_tramo = millas_hoy["tramos"][-1]
             st.success(f"Tramo: {ultimo_tramo['millas']:.1f} mi · "
                        f"Acumulado hoy: {ultimo_tramo['acumulado']:.1f} mi")
-            st.caption("Millas estimadas entre puntos confirmados: no es "
-                       "el odómetro del vehículo.")
+            st.caption("Distancia medida por calle (o estimada si el "
+                       "servicio no respondió): no es el odómetro del "
+                       "vehículo.")
+        with st.expander("Millas del día: calcular y odómetro"):
+            _form_millas(yo["id"], hoy, "merch")
         if millas_hoy["llegadas"]:
             with st.expander(f"Llegadas de hoy "
                              f"({len(millas_hoy['llegadas'])})"):
@@ -1277,6 +1689,9 @@ def vista_merch(yo: dict) -> None:
         else:
             desde_m, hasta_m = selector_periodo("mio")
             bloque_periodo(yo["id"], desde_m, hasta_m, clave="mio")
+
+        st.divider()
+        bloque_credito_tienda(yo, ruta)
 
     if st.button("Cerrar sesión"):
         del st.session_state["usuario"]
