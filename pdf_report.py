@@ -905,6 +905,33 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
         _seccion(pdf, f"Incidencias ({len(incidencias)})")
         _incidencias_del_dia(pdf, incidencias)
 
+    gastos = db.listar_gastos(fecha, merch_id)
+    if gastos:
+        resumen_gastos = db.total_gastos(fecha, merch_id)
+        _seccion(pdf, f"Gastos del día ({len(gastos)})")
+        filas_gastos = []
+        for g in gastos:
+            monto = (f"${_texto_monto(g['monto'])}"
+                     if g.get("monto") is not None else "pendiente")
+            filas_gastos.append([g["concepto"], g.get("descripcion") or "",
+                                 monto])
+        _tabla(pdf, ["Concepto", "Detalle", "Monto"], filas_gastos,
+               [42, 93, 40], ["L", "L", "R"])
+        aviso_total = f"Total del día: ${_texto_monto(resumen_gastos['total'])}"
+        if resumen_gastos["sin_monto"]:
+            aviso_total += (f" · {resumen_gastos['sin_monto']} sin monto "
+                            "(pendiente de confirmar)")
+        _nota(pdf, aviso_total)
+
+    eventos = db.listar_eventos_dia(fecha, merch_id)
+    if eventos:
+        _seccion(pdf, f"Eventos del día ({len(eventos)})")
+        for e in eventos:
+            texto = e["titulo"]
+            if e.get("texto"):
+                texto += f": {e['texto']}"
+            _parrafo(pdf, texto)
+
     _seccion(pdf, "Totales", alto_despues=55)
     _totales_comprobantes(pdf, len(visitas), confirmadas)
     _totales_millas(pdf, millas)
@@ -1120,7 +1147,10 @@ def generar_reporte_creditos(desde: str, hasta: str, estado: str = None,
         _nota(pdf, "Los recibos de este período no traen monto cargado: se "
                    "informan solo cajas.")
 
-    _seccion(pdf, f"Detalle ({len(ordenados)} créditos)")
+    n_creditos = len(ordenados)
+    detalle_titulo = ("Detalle (1 crédito)" if n_creditos == 1
+                      else f"Detalle ({n_creditos} créditos)")
+    _seccion(pdf, detalle_titulo)
     if not ordenados:
         _parrafo(pdf, "Sin créditos en el período.", color=GRIS, estilo="I")
         return bytes(pdf.output())

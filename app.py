@@ -1,6 +1,7 @@
 """app.py — Streamlit: panel de merchandising (Admin + Merchandiser)."""
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime, timedelta
@@ -11,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 import database as db
+import expediente
 import imagenes
 import importar_rutas
 from pdf_report import (generar_reporte_dia, generar_reporte_periodo,
@@ -994,6 +996,78 @@ def panel_creditos(yo: dict) -> None:
         width="stretch", key="dl_cred_csv")
 
 
+def bloque_gastos(yo: dict, fecha: str, propio: bool = True) -> None:
+    """Gastos del día: cargar y ver. Sirve para días de ruta y de viaje."""
+    uid = yo["id"] if propio else None
+    st.subheader(f"Gastos del día ({fecha})")
+    gastos = db.listar_gastos(fecha, uid)
+    resumen = db.total_gastos(fecha, uid)
+    if gastos:
+        for g in gastos:
+            monto = (f"${g['monto']:,.2f}"
+                     if g.get("monto") is not None else "sin monto")
+            quien = ""
+            if not propio:
+                us = db.listar_usuarios()
+                nombre = next((u["nombre"] for u in us
+                               if u["id"] == g["usuario_id"]), "")
+                quien = f" ({nombre})" if nombre else ""
+            st.write(f"- {g['concepto']} · {g.get('descripcion') or ''} · "
+                     f"{monto}{quien}")
+        aviso = f"Total: ${resumen['total']:,.2f}"
+        if resumen["sin_monto"]:
+            aviso += f" · {resumen['sin_monto']} sin monto"
+        st.caption(aviso)
+    else:
+        st.info("Sin gastos cargados este día.")
+
+    foto = capturar_foto("Foto del recibo (opcional)", f"gasto_foto_{fecha}")
+    with st.form(f"form_gasto_{fecha}", clear_on_submit=True):
+        concepto = st.selectbox("Concepto", db.CONCEPTOS_GASTO)
+        monto = st.text_input("Monto (USD)",
+                              help="Dejalo vacío si falta el recibo; queda "
+                                   "'pendiente de confirmar'.")
+        descripcion = st.text_input("Descripción")
+        if st.form_submit_button("Agregar gasto"):
+            try:
+                gid = db.crear_gasto(yo["id"], fecha, concepto,
+                                     monto or None, descripcion)
+                if foto is not None:
+                    datos = imagenes.comprimir_recibo(foto.getvalue())
+                    db.crear_foto_gasto(gid, datos,
+                                        foto.type or "image/jpeg")
+                st.success("Gasto agregado.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"No se pudo guardar: {exc}")
+
+
+def bloque_eventos(yo: dict, fecha: str, propio: bool = True) -> None:
+    """Eventos del día (para días de viaje sin ruta)."""
+    uid = yo["id"] if propio else None
+    st.subheader(f"Eventos del día ({fecha})")
+    eventos = db.listar_eventos_dia(fecha, uid)
+    if eventos:
+        for e in eventos:
+            texto = e["titulo"] + (f": {e['texto']}" if e.get("texto") else "")
+            st.write(f"- {texto}")
+    else:
+        st.info("Sin eventos cargados.")
+    with st.form(f"form_evento_{fecha}", clear_on_submit=True):
+        titulo = st.text_input("Título")
+        texto = st.text_area("Detalle")
+        if st.form_submit_button("Agregar evento"):
+            try:
+                db.crear_evento_dia(yo["id"], fecha, titulo, texto)
+                st.success("Evento agregado.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+
+
 def bloque_credito_tienda(yo: dict, ruta) -> None:
     """Etapa B: el merchandiser registra el crédito desde la tienda.
 
@@ -1126,10 +1200,10 @@ def vista_admin(yo: dict) -> None:
     c3.metric("Pendientes", k["pendientes"])
     c4.metric("Fecha", hoy)
 
-    (pestaña_kpis, pestaña_creditos, pestaña_sucesos, pestaña1, pestaña2,
-     pestaña3, pestaña4, pestaña5) = st.tabs(
-        ["Resumen", "Créditos", "Sucesos", "Rutas", "Usuarios", "Incidencias",
-         "Reportes", "📍 Ubicaciones"])
+    (pestaña_kpis, pestaña_creditos, pestaña_sucesos, pestaña_exp, pestaña1,
+     pestaña2, pestaña3, pestaña4, pestaña5) = st.tabs(
+        ["Resumen", "Créditos", "Sucesos", "Expediente", "Rutas", "Usuarios",
+         "Incidencias", "Reportes", "📍 Ubicaciones"])
 
     # ------------------------------------------------ KPIs con gráficas
     with pestaña_kpis:
@@ -1184,6 +1258,137 @@ def vista_admin(yo: dict) -> None:
                                           f"{v['hora_fin']}",
                     key="sucesos_visita")
                 bloque_sucesos_visita(yo, v_s, f"adm_{v_s['id']}")
+
+    # ------------------------------------- expediente y reporte (B7)
+    with pestaña_exp:
+        st.subheader("Reporte automático del día")
+        st.caption("Arma el texto para WhatsApp con lo cargado: POD, "
+                   "visitas, productos, acuerdos, incidencias, créditos y "
+                   "pendientes. No modifica ningún dato.")
+        usuarios_e = db.listar_usuarios()
+        merchs_e = [u for u in usuarios_e if u["rol"].lower() != "admin"]
+        if not merchs_e:
+            st.info("No hay merchandisers todavía.")
+        else:
+            m_e = st.selectbox("Merchandiser", merchs_e,
+                               format_func=lambda u: u["nombre"],
+                               key="exp_merch")
+            hoy_e = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
+            fecha_e = st.date_input("Día del reporte", value=hoy_e,
+                                    max_value=hoy_e, key="exp_fecha")
+            dia_e = fecha_e.strftime("%Y-%m-%d")
+            if st.button("Generar reporte del día", type="primary",
+                         key="btn_reporte_dia"):
+                try:
+                    texto_e = expediente.generar_reporte_dia(m_e["id"],
+                                                             dia_e)
+                except Exception as exc:
+                    st.error(f"No se pudo generar el reporte: {exc}")
+                else:
+                    st.session_state["reporte_dia_txt"] = texto_e
+                    st.session_state["reporte_dia_nombre"] = (
+                        f"reporte_dia_{dia_e}_{m_e['usuario']}.txt")
+            texto_rep = st.session_state.get("reporte_dia_txt")
+            if texto_rep:
+                st.code(texto_rep, language=None)
+                _boton_copiar(texto_rep)
+                st.download_button(
+                    "⬇️ Descargar reporte (.txt)",
+                    data=texto_rep.encode("utf-8"),
+                    file_name=st.session_state.get(
+                        "reporte_dia_nombre", "reporte_dia.txt"),
+                    mime="text/plain", key="dl_reporte_dia")
+
+        st.divider()
+        st.subheader("Productos no reconocidos")
+        st.caption("Textos de producto que no están en el catálogo. "
+                   "Mapealos a un producto real (queda como alias para la "
+                   "próxima vez) o marcalos como producto nuevo. Mientras "
+                   "tanto el reporte los muestra marcados.")
+        no_reconocidos = db.productos_no_reconocidos()
+        catalogo = db.listar_productos()
+        if not no_reconocidos:
+            st.success("No hay productos sin reconocer.")
+        for i, item in enumerate(no_reconocidos):
+            with st.expander(f"\"{item['texto_original']}\" · "
+                             f"{item['n']} línea(s)"):
+                if catalogo:
+                    ids = [0] + [p["id"] for p in catalogo]
+                    destino = st.selectbox(
+                        "¿A qué producto corresponde?", ids,
+                        format_func=lambda pid: (
+                            "Es producto nuevo (crear con ese texto)"
+                            if pid == 0 else
+                            next(p["nombre"] for p in catalogo
+                                 if p["id"] == pid)),
+                        key=f"mapa_destino_{i}")
+                else:
+                    st.caption("El catálogo está vacío: se va a crear un "
+                               "producto nuevo con ese texto.")
+                    destino = 0
+                if st.button("Mapear", key=f"btn_mapa_{i}"):
+                    try:
+                        if destino == 0:
+                            res = db.mapear_producto_no_reconocido(
+                                item["texto_original"],
+                                nuevo_nombre=item["texto_original"])
+                        else:
+                            res = db.mapear_producto_no_reconocido(
+                                item["texto_original"], producto_id=destino)
+                    except Exception as exc:
+                        st.error(str(exc))
+                    else:
+                        st.success(
+                            f"Mapeado: {res['lineas']} línea(s) ahora tienen "
+                            f"producto. Alias guardados: "
+                            + " | ".join(res["alias"]))
+                        st.rerun()
+
+        st.divider()
+        st.subheader("Catálogo de productos")
+        if catalogo:
+            st.dataframe(pd.DataFrame([
+                {"ID": p["id"], "Producto": p["nombre"],
+                 "UPC": p.get("upc") or "",
+                 "Alias": p.get("alias") or "",
+                 "Activo": bool(p.get("activo"))}
+                for p in catalogo]))
+        else:
+            st.caption("El catálogo está vacío.")
+        with st.form("form_producto", clear_on_submit=True):
+            c1, c2 = st.columns([2, 2])
+            nombre_p = c1.text_input("Nombre canónico del producto",
+                                     key="prod_nombre_admin")
+            upc_p = c2.text_input("UPC (opcional)", key="prod_upc_admin")
+            alias_p = st.text_input(
+                "Alias (separados por |)",
+                placeholder="Camphor | alcanfor", key="prod_alias_admin")
+            if st.form_submit_button("Agregar producto"):
+                try:
+                    db.crear_producto(nombre_p, upc=upc_p, alias=alias_p)
+                except Exception as exc:
+                    st.error(str(exc))
+                else:
+                    st.success("Producto agregado.")
+                    st.rerun()
+        if catalogo:
+            with st.form("form_alias"):
+                c1, c2 = st.columns([2, 2])
+                prod_alias = c1.selectbox(
+                    "Agregar alias a", catalogo,
+                    format_func=lambda p: p["nombre"], key="alias_producto")
+                alias_nuevo = c2.text_input("Alias nuevo",
+                                            placeholder="p. ej. Mutton",
+                                            key="alias_nuevo")
+                if st.form_submit_button("Agregar alias"):
+                    try:
+                        partes = db.agregar_alias_producto(
+                            prod_alias["id"], alias_nuevo)
+                    except Exception as exc:
+                        st.error(str(exc))
+                    else:
+                        st.success("Alias agregado: " + " | ".join(partes))
+                        st.rerun()
 
     # --------------------------------------------------------- rutas
     with pestaña1:
@@ -1341,7 +1546,31 @@ def vista_admin(yo: dict) -> None:
         if incs:
             st.subheader(f"Incidencias de hoy ({len(incs)})")
             with st.expander("Ver lista de incidencias"):
-                st.dataframe(pd.DataFrame(incs))
+                df_incs = pd.DataFrame(incs)
+                if "categoria" in df_incs.columns:
+                    df_incs["categoria"] = df_incs["categoria"].map(
+                        lambda c: db.ETIQUETAS_CATEGORIA_INCIDENCIA.get(
+                            c or "otro", c))
+                st.dataframe(df_incs)
+            with st.expander("Tipificar una incidencia (categoría)"):
+                inc_tip = st.selectbox(
+                    "Incidencia", incs,
+                    format_func=lambda i: f"#{i['id']} · {i['tienda']} · "
+                                          f"{i['tipo']}",
+                    key="inc_tip_sel")
+                cat_tip = st.selectbox(
+                    "Categoría", list(db.CATEGORIAS_INCIDENCIA),
+                    format_func=lambda c: db.ETIQUETAS_CATEGORIA_INCIDENCIA.get(
+                        c, c), key="inc_tip_cat")
+                if st.button("Guardar categoría", key="btn_inc_tip"):
+                    try:
+                        db.actualizar_categoria_incidencia(inc_tip["id"],
+                                                           cat_tip)
+                    except Exception as exc:
+                        st.error(str(exc))
+                    else:
+                        st.success("Categoría guardada.")
+                        st.rerun()
             with st.expander("Resolver / reabrir una incidencia"):
                 iid = st.number_input("ID de incidencia",
                                       min_value=1, step=1)
@@ -1379,12 +1608,12 @@ def vista_admin(yo: dict) -> None:
     # ----------------------------------------------------- reportes
     with pestaña4:
         st.subheader("Reportes PDF")
+        hoy_dt = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
         if merchs:
             m = st.selectbox("Merchandiser (reporte)", merchs,
                              format_func=lambda u: u["nombre"], key="rep")
             modo = st.radio("Tipo de reporte", ["Un día", "Por período"],
                             horizontal=True, key="modo_reporte")
-            hoy_dt = datetime.strptime(db.hoy(), "%Y-%m-%d").date()
             if modo == "Un día":
                 fecha_sel = st.date_input(
                     "Fecha del reporte (hoy o días anteriores)",
@@ -1398,6 +1627,18 @@ def vista_admin(yo: dict) -> None:
                 bloque_periodo(m["id"], desde, hasta, clave="admin")
         else:
             st.info("No hay merchandisers para generar reportes.")
+
+        st.divider()
+        st.subheader("Gastos y eventos (cualquier día)")
+        st.caption("Sirve para días de viaje o días sin ruta: se cargan acá "
+                   "y salen en el reporte con el mismo formato de siempre.")
+        fecha_g = st.date_input("Fecha de gastos", value=hoy_dt,
+                                max_value=hoy_dt, key="fecha_gastos")
+        fg = fecha_g.strftime("%Y-%m-%d")
+        propio_g = st.checkbox("Solo mis gastos", value=False,
+                               key="propio_gastos")
+        bloque_gastos(yo, fg, propio=propio_g)
+        bloque_eventos(yo, fg, propio=propio_g)
 
     with pestaña5:
         st.subheader("📍 Ubicaciones y asistencia de hoy")
@@ -1509,6 +1750,273 @@ def bloque_sucesos_anteriores(yo: dict) -> None:
                               f"({v.get('n_sucesos', 0)} sucesos)",
         key="suceso_visita_anterior")
     bloque_sucesos_visita(yo, eleccion, f"prev_{eleccion['id']}")
+
+
+# --------------------------------- expediente de la visita (B7)
+def _al_cambiar_tarea(tarea_id: int, clave: str) -> None:
+    """Callback del checkbox del checklist: guarda hecha/pendiente."""
+    db.marcar_tarea(tarea_id, bool(st.session_state.get(clave)))
+
+
+def _al_cambiar_solo_venta(visita_id: int, clave: str) -> None:
+    """Callback del "solo venta": no se le exige POD a la visita."""
+    db.marcar_solo_venta(visita_id, bool(st.session_state.get(clave)))
+
+
+def _aviso_exp(clave: str, nivel: str, texto: str) -> None:
+    """Deja un aviso para mostrar en la próxima pasada del panel."""
+    st.session_state[f"exp_msg_{clave}"] = (nivel, texto)
+
+
+def _boton_copiar(texto: str) -> None:
+    """Botón que copia el reporte al portapapeles (JS en un iframe)."""
+    try:
+        from streamlit.components.v1 import html as componente
+        datos = json.dumps(texto).replace("</", "<\\/")
+        componente(
+            """
+<button id="btn-copiar-reporte" onclick="copiar()"
+ style="padding:8px 14px;border-radius:8px;border:1px solid #0D47A1;
+ background:#0D47A1;color:#fff;font-weight:600;cursor:pointer;">
+ Copiar reporte
+</button>
+<script>
+const textoReporte = """
+            + datos
+            + """;
+function copiar() {
+  navigator.clipboard.writeText(textoReporte).then(function () {
+    document.getElementById('btn-copiar-reporte').textContent =
+      'Copiado';
+  }, function () {
+    document.getElementById('btn-copiar-reporte').textContent =
+      'No se pudo copiar: usar el boton del bloque de texto';
+  });
+}
+</script>
+""",
+            height=55,
+        )
+    except Exception:
+        pass
+
+
+def _expediente_visita(yo: dict, visita: dict, clave: str) -> None:
+    """Panel de una visita: checklist, productos, acuerdos y POD (B7).
+
+    Lo que no se reconoce contra el catálogo queda marcado ("Producto no
+    reconocido") y se sugiere; NUNCA se reemplaza sin confirmación.
+    """
+    vid = visita["id"]
+    aviso = st.session_state.pop(f"exp_msg_{clave}", None)
+    if aviso:
+        nivel, texto = aviso
+        (st.success(texto) if nivel == "ok"
+         else st.warning(texto) if nivel == "aviso"
+         else st.info(texto))
+
+    # --- Checklist -----------------------------------------------------
+    st.markdown("**Checklist de tareas**")
+    tareas = db.listar_tareas_visita(vid)
+    if tareas:
+        for t in tareas:
+            clave_w = f"tarea_{clave}_{t['id']}"
+            c1, c2 = st.columns([5, 1])
+            c1.checkbox(t["nombre"], value=bool(t["hecha"]), key=clave_w,
+                        on_change=_al_cambiar_tarea,
+                        args=(t["id"], clave_w))
+            if c2.button("Quitar", key=f"quitar_tarea_{clave}_{t['id']}",
+                         width="stretch"):
+                db.eliminar_tarea(t["id"])
+                st.rerun()
+    else:
+        st.caption("Sin checklist cargado.")
+    c1, c2 = st.columns(2)
+    if c1.button("Agregar tareas sugeridas", width="stretch",
+                 key=f"tareas_sug_{clave}"):
+        nuevas = db.crear_tareas_sugeridas(vid)
+        _aviso_exp(clave, "ok" if nuevas else "info",
+                   f"Se agregaron {len(nuevas)} tarea(s) al checklist."
+                   if nuevas else
+                   "El checklist ya tenía todas las tareas sugeridas.")
+        st.rerun()
+    with c2.form(f"form_tarea_{clave}", clear_on_submit=True):
+        nueva_tarea = st.text_input("Tarea nueva",
+                                    key=f"tarea_nueva_{clave}")
+        if st.form_submit_button("Agregar tarea"):
+            try:
+                db.registrar_tarea_visita(vid, nueva_tarea)
+            except Exception as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
+
+    # --- Productos -----------------------------------------------------
+    st.markdown("**Productos de la visita**")
+    lineas = db.listar_productos_visita(vid)
+    if lineas:
+        for linea in lineas:
+            estado = db.ETIQUETAS_ESTADO_PRODUCTO.get(
+                linea["estado"], linea["estado"])
+            if linea.get("producto_id") is None:
+                texto = (f"{estado} — ⚠ Producto no reconocido: "
+                         f"\"{linea['texto_original']}\" × "
+                         f"{linea['cantidad']:g}")
+            else:
+                texto = f"{estado} — {linea['nombre']} × {linea['cantidad']:g}"
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(texto)
+            if c2.button("Quitar", width="stretch",
+                         key=f"quitar_prod_{clave}_{linea['id']}"):
+                db.eliminar_producto_visita(linea["id"])
+                st.rerun()
+    else:
+        st.caption("Sin productos cargados.")
+    with st.form(f"form_prod_{clave}", clear_on_submit=True):
+        texto_prod = st.text_input(
+            "Producto (como lo dicta el POD o la tienda)",
+            key=f"prod_texto_{clave}")
+        c1, c2, c3 = st.columns(3)
+        cantidad_prod = c1.number_input(
+            "Cantidad", min_value=0.01, step=1.0, value=1.0,
+            key=f"prod_cant_{clave}")
+        estado_prod = c2.selectbox(
+            "Estado", list(db.ESTADOS_PRODUCTO),
+            format_func=lambda e: db.ETIQUETAS_ESTADO_PRODUCTO.get(e, e),
+            key=f"prod_estado_{clave}")
+        if st.form_submit_button("Agregar producto"):
+            try:
+                res = db.registrar_producto_visita(
+                    vid, texto_prod, cantidad_prod, estado_prod)
+            except Exception as exc:
+                st.error(str(exc))
+            else:
+                if res["reconocido"]:
+                    _aviso_exp(clave, "ok",
+                               f"Producto agregado: {res['nombre']}.")
+                else:
+                    aviso_txt = (
+                        "Producto no reconocido: se guardó el texto tal "
+                        f"cual (\"{res['texto_original']}\") y queda marcado "
+                        "para confirmarlo en el panel del administrador.")
+                    if res["sugerencias"]:
+                        aviso_txt += (" ¿Querías decir: "
+                                      + ", ".join(res["sugerencias"])
+                                      + "? NO se corrigió solo: lo "
+                                        "confirmás vos.")
+                    _aviso_exp(clave, "aviso", aviso_txt)
+                st.rerun()
+
+    # --- Acuerdos y programas ------------------------------------------
+    st.markdown("**Acuerdos y programas**")
+    acuerdos = db.listar_acuerdos_visita(vid)
+    if acuerdos:
+        for acuerdo in acuerdos:
+            tipo = db.ETIQUETAS_TIPO_ACUERDO.get(acuerdo["tipo"],
+                                                 acuerdo["tipo"])
+            extra = ""
+            if acuerdo.get("nombre_producto"):
+                extra = f" ({acuerdo['nombre_producto']}"
+                if acuerdo.get("cantidad") is not None:
+                    extra += f" × {acuerdo['cantidad']:g}"
+                extra += ")"
+            elif acuerdo.get("cantidad") is not None:
+                extra = f" (× {acuerdo['cantidad']:g})"
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(f"{tipo}: {acuerdo['texto']}{extra}")
+            if c2.button("Quitar", width="stretch",
+                         key=f"quitar_acuerdo_{clave}_{acuerdo['id']}"):
+                db.eliminar_acuerdo_visita(acuerdo["id"])
+                st.rerun()
+    else:
+        st.caption("Sin acuerdos cargados.")
+    with st.form(f"form_acuerdo_{clave}", clear_on_submit=True):
+        c1, c2 = st.columns([1, 2])
+        tipo_ac = c1.selectbox(
+            "Tipo", list(db.TIPOS_ACUERDO),
+            format_func=lambda t: db.ETIQUETAS_TIPO_ACUERDO.get(t, t),
+            key=f"acuerdo_tipo_{clave}")
+        texto_ac = c2.text_input("Acuerdo, programa o prueba",
+                                 key=f"acuerdo_texto_{clave}")
+        c3, c4 = st.columns(2)
+        prod_ac = c3.text_input("Producto (opcional)",
+                                key=f"acuerdo_prod_{clave}")
+        cant_ac = c4.number_input("Cantidad (opcional)", min_value=0.0,
+                                  step=1.0, value=0.0,
+                                  key=f"acuerdo_cant_{clave}")
+        if st.form_submit_button("Agregar acuerdo"):
+            producto_id = None
+            aviso_prod = None
+            if str(prod_ac or "").strip():
+                encontrado = db.buscar_producto(prod_ac)
+                if encontrado:
+                    producto_id = encontrado["id"]
+                else:
+                    aviso_prod = (
+                        f"El producto \"{prod_ac.strip()}\" no está en el "
+                        "catálogo: el acuerdo se guardó sin producto.")
+            try:
+                db.registrar_acuerdo_visita(
+                    vid, tipo_ac, texto_ac, producto_id=producto_id,
+                    cantidad=(cant_ac if cant_ac and cant_ac > 0 else None))
+            except Exception as exc:
+                st.error(str(exc))
+            else:
+                if aviso_prod:
+                    _aviso_exp(clave, "aviso", aviso_prod)
+                st.rerun()
+
+    # --- Datos del POD --------------------------------------------------
+    st.markdown("**Datos del POD**")
+    pod = db.obtener_pod(vid) or {}
+    st.caption(f"Fotos del POD subidas: {db.contar_recibos(vid)} "
+               "(la foto se carga en «Comprobantes de entrega»).")
+    with st.form(f"form_pod_{clave}"):
+        c1, c2, c3 = st.columns(3)
+        factura = c1.text_input(
+            "N° de factura", value=pod.get("numero_factura") or "",
+            key=f"pod_factura_{clave}")
+        monto = c2.text_input(
+            "Monto total",
+            value="" if pod.get("monto") is None else f"{pod['monto']:.2f}",
+            key=f"pod_monto_{clave}")
+        unidades = c3.text_input(
+            "Unidades",
+            value="" if pod.get("unidades") is None
+            else str(pod["unidades"]), key=f"pod_unidades_{clave}")
+        c4, c5 = st.columns(2)
+        fecha_fact = c4.text_input(
+            "Fecha de factura (AAAA-MM-DD)",
+            value=pod.get("fecha_factura") or "",
+            key=f"pod_ff_{clave}")
+        fecha_rec = c5.text_input(
+            "Fecha de recibido (AAAA-MM-DD)",
+            value=pod.get("fecha_recibida") or "",
+            key=f"pod_fr_{clave}")
+        c6, c7 = st.columns(2)
+        paginas = c6.text_input(
+            "Páginas subidas",
+            value="" if pod.get("paginas") is None
+            else str(pod["paginas"]), key=f"pod_pag_{clave}")
+        paginas_fact = c7.text_input(
+            "Páginas de la factura (si lo dice)",
+            value="" if pod.get("paginas_factura") is None
+            else str(pod["paginas_factura"]),
+            key=f"pod_pagf_{clave}")
+        if st.form_submit_button("Guardar datos del POD"):
+            try:
+                db.guardar_pod(vid, factura, monto, unidades, fecha_fact,
+                               fecha_rec, paginas, paginas_fact)
+            except Exception as exc:
+                st.error(str(exc))
+            else:
+                _aviso_exp(clave, "ok", "Datos del POD guardados.")
+                st.rerun()
+    st.checkbox("Solo venta (no se exige POD)",
+                value=bool(visita.get("solo_venta")),
+                key=f"solo_venta_{clave}",
+                on_change=_al_cambiar_solo_venta,
+                args=(vid, f"solo_venta_{clave}"))
 
 
 def vista_merch(yo: dict) -> None:
@@ -1824,6 +2332,17 @@ def vista_merch(yo: dict) -> None:
             for v in visitas:
                 bloque_sucesos_visita(yo, v, f"hoy_{v['id']}")
 
+            # --- Expediente de la visita (bloque 7) -------------------
+            st.subheader("Expediente de la visita")
+            st.caption("Productos con su estado, acuerdos, checklist y "
+                       "datos del POD. Lo que no está en el catálogo queda "
+                       "marcado: no se corrige solo.")
+            visita_exp = st.selectbox(
+                "Visita a completar", visitas,
+                format_func=lambda v: f"{v['tienda']} · {v['hora_inicio']}",
+                key="exp_visita_merch")
+            _expediente_visita(yo, visita_exp, "merch")
+
             # --- Registrar incidencia (SIN st.form: los uploaders de
             # fotos no están permitidos dentro de forms en Streamlit)
             st.subheader("Registrar incidencia (con foto)")
@@ -1832,6 +2351,13 @@ def vista_merch(yo: dict) -> None:
             tipo = st.selectbox("Tipo de incidencia",
                                 ["Dañada", "Movida", "Faltante",
                                  "Vencida", "Otra"])
+            categoria_inc = st.selectbox(
+                "Categoría (tipificación del bloque 7)",
+                list(db.CATEGORIAS_INCIDENCIA),
+                format_func=lambda c: db.ETIQUETAS_CATEGORIA_INCIDENCIA.get(
+                    c, c),
+                index=list(db.CATEGORIAS_INCIDENCIA).index("otro"),
+                key="inc_categoria")
             sku = st.text_input("SKU")
             cantidad = st.number_input("Cantidad", min_value=1,
                                        step=1, value=1)
@@ -1854,7 +2380,7 @@ def vista_merch(yo: dict) -> None:
                         try:
                             db.crear_incidencia(visita["id"], tipo, sku,
                                                 int(cantidad), descripcion,
-                                                rel)
+                                                rel, categoria=categoria_inc)
                         except Exception as exc:
                             st.error(f"No se pudo registrar la incidencia: "
                                      f"{exc}")
@@ -1918,6 +2444,9 @@ def vista_merch(yo: dict) -> None:
 
         st.divider()
         bloque_credito_tienda(yo, ruta)
+
+        st.divider()
+        bloque_gastos(yo, db.hoy())
 
         st.divider()
         bloque_sucesos_anteriores(yo)

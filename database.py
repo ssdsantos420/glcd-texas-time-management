@@ -17,6 +17,7 @@ import secrets as _secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import urllib.request
 from datetime import datetime, timedelta
 from math import asin, cos, radians, sin, sqrt
@@ -138,7 +139,9 @@ _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "marcajes", "tiendas", "recibos_visita",
                             "llegadas", "creditos", "fotos_credito",
                             "ajustes_millas", "sucesos_visita",
-                            "fotos_suceso"})
+                            "fotos_suceso", "productos", "visita_productos",
+                            "visita_acuerdos", "visita_tareas", "pods",
+                            "gastos", "gastos_fotos", "eventos_dia"})
 
 
 def _sentencias(guion: str):
@@ -464,7 +467,8 @@ CREATE TABLE IF NOT EXISTS visitas (
     tipo TEXT NOT NULL,
     notas TEXT,
     lat REAL,
-    lon REAL
+    lon REAL,
+    solo_venta INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS incidencias (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -474,7 +478,8 @@ CREATE TABLE IF NOT EXISTS incidencias (
     cantidad INTEGER NOT NULL DEFAULT 1,
     descripcion TEXT,
     foto TEXT,
-    resuelta INTEGER NOT NULL DEFAULT 0
+    resuelta INTEGER NOT NULL DEFAULT 0,
+    categoria TEXT NOT NULL DEFAULT 'otro'
 );
 CREATE TABLE IF NOT EXISTS intentos_login (
     usuario TEXT PRIMARY KEY,
@@ -573,6 +578,82 @@ CREATE TABLE IF NOT EXISTS fotos_credito (
     orden INTEGER NOT NULL DEFAULT 1,
     momento TEXT NOT NULL
 );
+-- Bloque 7: expediente de la tienda (catálogo, productos, acuerdos,
+-- checklist y datos del POD). Las fotos del POD siguen en recibos_visita.
+CREATE TABLE IF NOT EXISTS productos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre TEXT NOT NULL,
+    upc TEXT,
+    sku TEXT,
+    categoria TEXT,
+    activo INTEGER NOT NULL DEFAULT 1,
+    alias TEXT,
+    creado TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS visita_productos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visita_id INTEGER NOT NULL REFERENCES visitas(id) ON DELETE CASCADE,
+    producto_id INTEGER REFERENCES productos(id),
+    texto_original TEXT NOT NULL,
+    cantidad REAL NOT NULL DEFAULT 1,
+    estado TEXT NOT NULL DEFAULT 'trabajado',
+    momento TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS visita_acuerdos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visita_id INTEGER NOT NULL REFERENCES visitas(id) ON DELETE CASCADE,
+    tipo TEXT NOT NULL DEFAULT 'acuerdo',
+    texto TEXT NOT NULL,
+    producto_id INTEGER REFERENCES productos(id),
+    cantidad REAL,
+    momento TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS visita_tareas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visita_id INTEGER NOT NULL REFERENCES visitas(id) ON DELETE CASCADE,
+    nombre TEXT NOT NULL,
+    hecha INTEGER NOT NULL DEFAULT 0,
+    orden INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pods (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visita_id INTEGER NOT NULL UNIQUE REFERENCES visitas(id) ON DELETE CASCADE,
+    numero_factura TEXT,
+    monto REAL,
+    unidades INTEGER,
+    fecha_factura TEXT,
+    fecha_recibida TEXT,
+    paginas INTEGER,
+    paginas_factura INTEGER,
+    momento TEXT NOT NULL
+);
+-- Bloque 10: gastos por día y eventos de días sin ruta.
+CREATE TABLE IF NOT EXISTS gastos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha TEXT NOT NULL,
+    usuario_id INTEGER NOT NULL,
+    concepto TEXT NOT NULL,
+    descripcion TEXT,
+    monto REAL,
+    nota TEXT,
+    momento TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gastos_fotos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    gasto_id INTEGER NOT NULL REFERENCES gastos(id) ON DELETE CASCADE,
+    imagen BLOB NOT NULL,
+    tipo_mime TEXT NOT NULL,
+    orden INTEGER NOT NULL DEFAULT 0,
+    momento TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS eventos_dia (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha TEXT NOT NULL,
+    usuario_id INTEGER NOT NULL,
+    titulo TEXT NOT NULL,
+    texto TEXT,
+    momento TEXT NOT NULL
+);
 """
 
 # El mismo esquema para Postgres: sólo cambia el autoincremental y el
@@ -596,6 +677,11 @@ _COLUMNAS_NUEVAS = (
     ("marcajes", "calculado_en", "TEXT"),
     ("marcajes", "metodo", "TEXT"),
     ("marcajes", "precision_m", "REAL"),
+    # Bloque 7:
+    ("incidencias", "categoria", "TEXT NOT NULL DEFAULT 'otro'"),
+    ("visitas", "solo_venta", "INTEGER NOT NULL DEFAULT 0"),
+    ("productos", "sku", "TEXT"),
+    ("productos", "categoria", "TEXT"),
 )
 
 
@@ -967,14 +1053,29 @@ def minutos_visita(visita: dict) -> int:
 
 # ------------------------------------------------------- incidencias
 def crear_incidencia(visita_id: int, tipo: str, sku: str, cantidad: int,
-                     descripcion: str = None, foto_rel: str = None) -> int:
+                     descripcion: str = None, foto_rel: str = None,
+                     categoria: str = "otro") -> int:
+    """Crea una incidencia. ``categoria`` es la tipificación del bloque 7
+    (powerwing_ocupado, gerente_no_disponible, ...); por defecto "otro",
+    igual que las incidencias viejas."""
+    if categoria not in CATEGORIAS_INCIDENCIA:
+        raise ValueError(f"Categoría inválida: {categoria!r}.")
     with _conexion() as con:
         cur = con.execute(
             "INSERT INTO incidencias (visita_id,tipo,sku,cantidad,"
-            "descripcion,foto,resuelta) VALUES (?,?,?,?,?,?,0)",
+            "descripcion,foto,resuelta,categoria) VALUES (?,?,?,?,?,?,0,?)",
             (visita_id, tipo, (sku or "").strip().upper(), cantidad,
-             descripcion, foto_rel))
+             descripcion, foto_rel, categoria))
         return cur.lastrowid
+
+
+def actualizar_categoria_incidencia(iid: int, categoria: str) -> None:
+    """Tipifica (o re-tipifica) una incidencia existente."""
+    if categoria not in CATEGORIAS_INCIDENCIA:
+        raise ValueError(f"Categoría inválida: {categoria!r}.")
+    with _conexion() as con:
+        con.execute("UPDATE incidencias SET categoria=? WHERE id=?",
+                    (categoria, iid))
 
 
 def resolver_incidencia(iid: int, resuelta: bool) -> None:
@@ -1093,6 +1194,47 @@ def contar_recibos(visita_id: int) -> int:
             "SELECT COUNT(*) AS n FROM recibos_visita WHERE visita_id=?",
             (visita_id,)).fetchone()
     return fila["n"] if fila else 0
+
+
+# --------------------------------- expediente de la tienda (B7)
+# Catálogo de productos, líneas de producto por visita, acuerdos, checklist
+# y datos del POD. Lo que no se reconoce contra el catálogo se guarda con
+# producto_id nulo y se marca: NUNCA se corrige en silencio.
+ESTADOS_PRODUCTO = ("trabajado", "pedido", "credito", "planograma")
+ETIQUETAS_ESTADO_PRODUCTO = {
+    "trabajado": "Trabajado",
+    "pedido": "Pedido",
+    "credito": "Crédito",
+    "planograma": "Planograma",
+}
+TIPOS_ACUERDO = ("prueba", "programa", "acuerdo")
+ETIQUETAS_TIPO_ACUERDO = {
+    "prueba": "Prueba",
+    "programa": "Programa",
+    "acuerdo": "Acuerdo",
+}
+CATEGORIAS_INCIDENCIA = ("powerwing_ocupado", "gerente_no_disponible",
+                         "cambio_gerencia", "bloqueo_temporal",
+                         "tienda_cancelada", "faltante_pod", "otro")
+ETIQUETAS_CATEGORIA_INCIDENCIA = {
+    "powerwing_ocupado": "Powerwing ocupado",
+    "gerente_no_disponible": "Gerente no disponible",
+    "cambio_gerencia": "Cambio de gerencia",
+    "bloqueo_temporal": "Bloqueo temporal",
+    "tienda_cancelada": "Tienda cancelada",
+    "faltante_pod": "Faltante de POD",
+    "otro": "Otro",
+}
+# Checklist sugerido por visita (el admin puede agregar o quitar).
+TAREAS_SUGERIDAS = (
+    "Check-in",
+    "POD",
+    "Merch",
+    "Imprimir check-in",
+    "Caja UPS",
+    "Display Arymar",
+    "Orden telefónica con el Sr. Luis",
+)
 
 
 # ------------------------------------------- créditos de tienda (B4)
@@ -1347,6 +1489,135 @@ def contar_fotos_credito(credito_id: int) -> int:
     return fila["n"] if fila else 0
 
 
+# ------------------------------------------------------------ gastos (bloque 10)
+CONCEPTOS_GASTO = ("gasolina", "peaje", "comida", "estacionamiento",
+                   "hotel", "materiales", "miscelaneos", "otro")
+
+
+def crear_gasto(uid: int, fecha: str, concepto: str, monto=None,
+                descripcion: str = None, nota: str = None) -> int:
+    """Registra un gasto del día. El monto puede faltar (recibo perdido):
+    en ese caso el gasto queda 'pendiente de confirmar' en el reporte."""
+    concepto = (concepto or "otro").strip().lower()
+    if concepto not in CONCEPTOS_GASTO:
+        concepto = "otro"
+    if monto not in (None, ""):
+        try:
+            monto = float(str(monto).replace("$", "").replace(",", ""))
+        except (TypeError, ValueError):
+            raise ValueError("El monto no es un número.")
+        if monto <= 0:
+            raise ValueError("El monto debe ser mayor que cero.")
+    else:
+        monto = None
+    if monto is None and not ((descripcion or "").strip() or (nota or "").strip()):
+        raise ValueError("Un gasto necesita monto o una descripción.")
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO gastos (fecha,usuario_id,concepto,descripcion,monto,"
+            "nota,momento) VALUES (?,?,?,?,?,?,?)",
+            (fecha, uid, concepto, (descripcion or "").strip() or None,
+             monto, (nota or "").strip() or None, ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_gastos(fecha: str = None, uid: int = None) -> list[dict]:
+    sql = "SELECT * FROM gastos"
+    filtros, params = [], []
+    if fecha:
+        filtros.append("fecha=?")
+        params.append(fecha)
+    if uid is not None:
+        filtros.append("usuario_id=?")
+        params.append(uid)
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY momento, id"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+def total_gastos(fecha: str, uid: int = None) -> dict:
+    """{'total': float, 'con_monto': int, 'sin_monto': int} del día."""
+    gastos = listar_gastos(fecha, uid)
+    total = sum(g["monto"] for g in gastos if g.get("monto") is not None)
+    con_monto = sum(1 for g in gastos if g.get("monto") is not None)
+    return {"total": round(total, 2), "con_monto": con_monto,
+            "sin_monto": len(gastos) - con_monto}
+
+
+def crear_foto_gasto(gasto_id: int, imagen: bytes,
+                     tipo_mime: str = None) -> int:
+    if not imagen:
+        raise ValueError("La foto está vacía.")
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT COALESCE(MAX(orden), 0) + 1 AS siguiente "
+            "FROM gastos_fotos WHERE gasto_id=?", (gasto_id,)).fetchone()
+        orden = fila["siguiente"] if fila else 1
+        cur = con.execute(
+            "INSERT INTO gastos_fotos (gasto_id,imagen,tipo_mime,orden,"
+            "momento) VALUES (?,?,?,?,?)",
+            (gasto_id, imagen, tipo_mime or "image/jpeg", orden,
+             ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_fotos_gasto(gasto_id: int) -> list[dict]:
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(
+            "SELECT id, orden, momento FROM gastos_fotos "
+            "WHERE gasto_id=? ORDER BY orden, id", (gasto_id,))]
+
+
+def obtener_imagen_gasto(foto_id: int):
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT imagen, tipo_mime FROM gastos_fotos WHERE id=?",
+            (foto_id,)).fetchone()
+    if fila is None:
+        return None
+    imagen = fila["imagen"]
+    if isinstance(imagen, memoryview):
+        imagen = bytes(imagen)
+    return {"imagen": imagen, "tipo_mime": fila["tipo_mime"]}
+
+
+def eliminar_foto_gasto(foto_id: int) -> None:
+    with _conexion() as con:
+        con.execute("DELETE FROM gastos_fotos WHERE id=?", (foto_id,))
+
+
+def crear_evento_dia(uid: int, fecha: str, titulo: str,
+                     texto: str = None) -> int:
+    titulo = (titulo or "").strip()
+    if not titulo:
+        raise ValueError("Falta el título del evento.")
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO eventos_dia (fecha,usuario_id,titulo,texto,momento) "
+            "VALUES (?,?,?,?,?)",
+            (fecha, uid, titulo, (texto or "").strip() or None,
+             ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_eventos_dia(fecha: str = None, uid: int = None) -> list[dict]:
+    sql = "SELECT * FROM eventos_dia"
+    filtros, params = [], []
+    if fecha:
+        filtros.append("fecha=?")
+        params.append(fecha)
+    if uid is not None:
+        filtros.append("usuario_id=?")
+        params.append(uid)
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY momento, id"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
 # ------------------------------------------------------------ KPIs
 def kpis_admin(fecha: str) -> dict:
     with _conexion() as con:
@@ -1458,6 +1729,517 @@ def horas_trabajadas(uid: int, fecha: str) -> float:
     if inicio is not None:
         total += (ahora() - inicio).total_seconds() / 60.0
     return total
+
+
+# ============================ expediente de la tienda (B7) ==========
+def normalizar_texto(texto) -> str:
+    """Minúsculas, sin acentos, sin signos y con espacios simples.
+
+    Base de la búsqueda tolerante del catálogo: "Té de Cúrcuma" y
+    "te de curcuma" son lo mismo, y "Camphor" encuentra "ARY CAMPHOR
+    OINTMT". No sirve para mostrar: sólo para comparar.
+    """
+    t = unicodedata.normalize("NFKD", str(texto or ""))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = t.lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return " ".join(t.split())
+
+
+def _claves_producto(producto: dict) -> list[str]:
+    """Nombre y aliases normalizados de un producto (para comparar)."""
+    claves = [normalizar_texto(producto.get("nombre"))]
+    for parte in str(producto.get("alias") or "").split("|"):
+        clave = normalizar_texto(parte)
+        if clave:
+            claves.append(clave)
+    return [c for c in dict.fromkeys(claves) if c]
+
+
+def _coincide(producto: dict, clave: str):
+    """'exacto' si una clave es igual, 'parcial' si una contiene a la otra."""
+    if not clave:
+        return None
+    claves = _claves_producto(producto)
+    if clave in claves:
+        return "exacto"
+    for k in claves:
+        if clave in k or k in clave:
+            return "parcial"
+    return None
+
+
+def buscar_producto(texto):
+    """Producto activo que coincide con ``texto``, o None.
+
+    Tolerante: sin acentos, mayúsculas ni signos, y parcial ("Camphor"
+    encuentra "ARY CAMPHOR OINTMT"). Si hay VARIAS coincidencias parciales
+    no se elige una al azar: devuelve None. Se sugiere, no se corrige.
+    """
+    clave = normalizar_texto(texto)
+    if not clave:
+        return None
+    with _conexion() as con:
+        productos = [dict(f) for f in con.execute(
+            "SELECT * FROM productos WHERE activo=1 ORDER BY id")]
+    exactos = [p for p in productos if _coincide(p, clave) == "exacto"]
+    if len(exactos) == 1:
+        return exactos[0]
+    if len(exactos) > 1:
+        return None
+    parciales = [p for p in productos if _coincide(p, clave) == "parcial"]
+    if len(parciales) == 1:
+        return parciales[0]
+    return None
+
+
+def buscar_productos(texto, limite: int = 8) -> list[dict]:
+    """Sugerencias del catálogo: exactos primero, luego parciales."""
+    clave = normalizar_texto(texto)
+    if not clave:
+        return []
+    with _conexion() as con:
+        productos = [dict(f) for f in con.execute(
+            "SELECT * FROM productos WHERE activo=1 ORDER BY id")]
+    hallados = []
+    for p in productos:
+        tipo = _coincide(p, clave)
+        if tipo:
+            hallados.append((0 if tipo == "exacto" else 1, p))
+    hallados.sort(key=lambda par: (par[0], len(par[1]["nombre"]),
+                                   par[1]["id"]))
+    return [p for _, p in hallados[:limite]]
+
+
+def listar_productos(solo_activos: bool = True) -> list[dict]:
+    sql = "SELECT * FROM productos"
+    if solo_activos:
+        sql += " WHERE activo=1"
+    sql += " ORDER BY nombre"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql)]
+
+
+def obtener_producto(pid: int):
+    with _conexion() as con:
+        fila = con.execute("SELECT * FROM productos WHERE id=?",
+                           (pid,)).fetchone()
+    return dict(fila) if fila else None
+
+
+def importar_catalogo(ruta_csv: str = None) -> dict:
+    """Carga el catálogo GLCD desde un CSV (sku,nombre,presentacion,categoria).
+
+    Es upsert y no destructivo: agrega lo nuevo, completa el sku y la
+    categoría de lo que ya existía por sku o por nombre normalizado, y no
+    borra productos creados a mano. Devuelve un resumen con los conteos.
+    """
+    import csv
+    ruta = Path(ruta_csv) if ruta_csv else (
+        Path(__file__).resolve().parent / "catalogo_glcd.csv")
+    if not ruta.exists():
+        raise ValueError(f"No existe el archivo de catálogo: {ruta}")
+
+    filas = []
+    with open(ruta, encoding="utf-8-sig", newline="") as fh:
+        lector = csv.DictReader(fh)
+        for fila in lector:
+            if fila.get("nombre") or fila.get("sku"):
+                filas.append(fila)
+
+    agregados = 0
+    actualizados = 0
+    ignorados = 0
+    with _conexion() as con:
+        todos = [dict(f) for f in con.execute(
+            "SELECT * FROM productos ORDER BY id")]
+        por_sku = {p["sku"]: p for p in todos if p.get("sku")}
+        nombres = [normalizar_texto(p["nombre"]) for p in todos]
+        for fila in filas:
+            nombre = (fila.get("nombre") or "").strip()
+            sku = (fila.get("sku") or "").strip() or None
+            categoria = (fila.get("categoria") or "").strip() or None
+            if not nombre and not sku:
+                ignorados += 1
+                continue
+            existente = None
+            if sku and sku in por_sku:
+                existente = por_sku[sku]
+            elif nombre:
+                clave = normalizar_texto(nombre)
+                existente = next(
+                    (p for p in todos if normalizar_texto(p["nombre"]) == clave),
+                    None)
+            if existente:
+                con.execute(
+                    "UPDATE productos SET sku=?, categoria=?, nombre=? "
+                    "WHERE id=?",
+                    (sku or existente.get("sku"),
+                     categoria or existente.get("categoria"),
+                     nombre or existente["nombre"], existente["id"]))
+                actualizados += 1
+            else:
+                con.execute(
+                    "INSERT INTO productos "
+                    "(nombre,upc,sku,categoria,activo,alias,creado) "
+                    "VALUES (?,?,?,?,1,NULL,?)",
+                    (nombre or ("SKU " + sku), None, sku, categoria,
+                     ahora().isoformat()))
+                agregados += 1
+    return {"filas": len(filas), "agregados": agregados,
+            "actualizados": actualizados, "ignorados": ignorados}
+
+
+def crear_producto(nombre: str, upc: str = None, alias: str = None,
+                   activo: bool = True) -> int:
+    """Agrega un producto al catálogo (nombre obligatorio y único, comparado
+    sin acentos ni mayúsculas)."""
+    nombre = (nombre or "").strip()
+    if not nombre:
+        raise ValueError("Falta el nombre del producto.")
+    clave = normalizar_texto(nombre)
+    with _conexion() as con:
+        for fila in con.execute("SELECT nombre FROM productos"):
+            if normalizar_texto(fila["nombre"]) == clave:
+                raise ValueError("Ya existe un producto con ese nombre.")
+        partes = [p.strip() for p in str(alias or "").split("|")
+                  if p.strip()]
+        cur = con.execute(
+            "INSERT INTO productos (nombre,upc,activo,alias,creado) "
+            "VALUES (?,?,?,?,?)",
+            (nombre, (upc or "").strip() or None, 1 if activo else 0,
+             " | ".join(partes) or None, ahora().isoformat()))
+        return cur.lastrowid
+
+
+def agregar_alias_producto(producto_id: int, alias: str) -> list[str]:
+    """Suma un alias al producto (sin repetir) y devuelve la lista final."""
+    alias = (alias or "").strip()
+    if not alias:
+        raise ValueError("Falta el alias.")
+    producto = obtener_producto(producto_id)
+    if producto is None:
+        raise ValueError("El producto no existe.")
+    partes = [p.strip() for p in str(producto.get("alias") or "").split("|")
+              if p.strip()]
+    if normalizar_texto(alias) not in [normalizar_texto(p) for p in partes]:
+        partes.append(alias)
+    with _conexion() as con:
+        con.execute("UPDATE productos SET alias=? WHERE id=?",
+                    (" | ".join(partes) or None, producto_id))
+    return partes
+
+
+def registrar_producto_visita(visita_id: int, texto: str, cantidad=1,
+                              estado: str = "trabajado",
+                              producto_id: int = None) -> dict:
+    """Agrega una línea de producto a la visita y devuelve el resultado.
+
+    - Compara ``texto`` con el catálogo (sin acentos, mayúsculas, parcial).
+    - Si no hay coincidencia unívoca: ``producto_id`` queda NULL, se guarda
+      el texto original tal cual y el resultado trae ``reconocido=False``
+      ("Producto no reconocido"). Las sugerencias vuelven para MOSTRARLAS:
+      nunca se reemplaza el texto sin que una persona lo confirme.
+    - ``producto_id`` explícito = mapeo decidido por la persona.
+    """
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("Falta el producto.")
+    if estado not in ESTADOS_PRODUCTO:
+        raise ValueError(f"Estado inválido: {estado!r}.")
+    try:
+        cantidad = float(cantidad)
+    except (TypeError, ValueError):
+        raise ValueError("Cantidad inválida: usa un número.")
+    if cantidad <= 0:
+        raise ValueError("La cantidad tiene que ser más de cero.")
+    sugerencias = buscar_productos(texto, limite=5)
+    if producto_id is not None:
+        producto = obtener_producto(producto_id)
+        if producto is None:
+            raise ValueError("El producto no existe.")
+    else:
+        producto = buscar_producto(texto)
+    reconocido = producto is not None
+    momento = ahora().isoformat()
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO visita_productos (visita_id,producto_id,"
+            "texto_original,cantidad,estado,momento) VALUES (?,?,?,?,?,?)",
+            (visita_id, producto["id"] if reconocido else None, texto,
+             cantidad, estado, momento))
+        linea_id = cur.lastrowid
+    return {"id": linea_id,
+            "producto_id": producto["id"] if reconocido else None,
+            "nombre": producto["nombre"] if reconocido else None,
+            "reconocido": reconocido, "texto_original": texto,
+            "cantidad": cantidad, "estado": estado,
+            "sugerencias": [s["nombre"] for s in sugerencias]}
+
+
+def listar_productos_visita(visita_id: int) -> list[dict]:
+    """Líneas de la visita con el nombre del producto (si se reconoció).
+
+    ``producto_id`` nulo = "Producto no reconocido"; ``nombre`` cae al
+    texto original y ``reconocido`` es False.
+    """
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT vp.*, p.nombre AS nombre_producto "
+            "FROM visita_productos vp "
+            "LEFT JOIN productos p ON p.id = vp.producto_id "
+            "WHERE vp.visita_id=? ORDER BY vp.id", (visita_id,)).fetchall()
+    salida = []
+    for fila in filas:
+        dato = dict(fila)
+        dato["reconocido"] = dato.get("producto_id") is not None
+        dato["nombre"] = (dato.get("nombre_producto")
+                          if dato["reconocido"] else dato["texto_original"])
+        salida.append(dato)
+    return salida
+
+
+def eliminar_producto_visita(linea_id: int) -> None:
+    with _conexion() as con:
+        con.execute("DELETE FROM visita_productos WHERE id=?",
+                    (linea_id,))
+
+
+def productos_no_reconocidos() -> list[dict]:
+    """Textos sin producto (agrupados) para mapearlos en el panel del admin."""
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT texto_original, COUNT(*) AS n FROM visita_productos "
+            "WHERE producto_id IS NULL GROUP BY texto_original "
+            "ORDER BY n DESC, texto_original").fetchall()
+    return [{"texto_original": f["texto_original"], "n": f["n"]}
+            for f in filas]
+
+
+def mapear_producto_no_reconocido(texto_original: str,
+                                  producto_id: int = None,
+                                  nuevo_nombre: str = None) -> dict:
+    """Mapea un texto no reconocido a un producto (existente o nuevo).
+
+    - ``producto_id``: le agrega el texto como ALIAS y ata todas las líneas
+      con ese texto al producto.
+    - ``nuevo_nombre``: crea el producto (o usa el que ya se llame así) y
+      lo mapea. Es la opción "es producto nuevo".
+    Devuelve {"producto_id", "alias", "lineas"}.
+    """
+    texto_original = (texto_original or "").strip()
+    if not texto_original:
+        raise ValueError("Falta el texto original.")
+    if producto_id is not None and nuevo_nombre:
+        raise ValueError("Elegí una opción: producto existente o producto "
+                         "nuevo.")
+    if producto_id is None and not nuevo_nombre:
+        raise ValueError("Falta el producto al que mapear.")
+    if producto_id is None:
+        nombre = (nuevo_nombre or texto_original).strip()
+        existente = None
+        clave = normalizar_texto(nombre)
+        for producto in listar_productos(solo_activos=False):
+            if normalizar_texto(producto["nombre"]) == clave:
+                existente = producto
+                break
+        producto_id = (existente["id"] if existente
+                       else crear_producto(nombre))
+    elif obtener_producto(producto_id) is None:
+        raise ValueError("El producto no existe.")
+    alias = agregar_alias_producto(producto_id, texto_original)
+    with _conexion() as con:
+        cur = con.execute(
+            "UPDATE visita_productos SET producto_id=? "
+            "WHERE producto_id IS NULL AND texto_original=?",
+            (producto_id, texto_original))
+        lineas = cur.rowcount if cur.rowcount is not None else 0
+    return {"producto_id": producto_id, "alias": alias,
+            "lineas": max(0, int(lineas))}
+
+
+# ---- acuerdos / programas por visita --------------------------------
+def registrar_acuerdo_visita(visita_id: int, tipo: str, texto: str,
+                             producto_id: int = None, cantidad=None) -> int:
+    if tipo not in TIPOS_ACUERDO:
+        raise ValueError(f"Tipo de acuerdo inválido: {tipo!r}.")
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("Falta el texto del acuerdo.")
+    if producto_id is not None and obtener_producto(producto_id) is None:
+        raise ValueError("El producto no existe.")
+    cant = None
+    if cantidad is not None and str(cantidad).strip() != "":
+        try:
+            cant = float(cantidad)
+        except (TypeError, ValueError):
+            raise ValueError("Cantidad inválida.")
+        if cant <= 0:
+            raise ValueError("La cantidad tiene que ser más de cero.")
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO visita_acuerdos (visita_id,tipo,texto,producto_id,"
+            "cantidad,momento) VALUES (?,?,?,?,?,?)",
+            (visita_id, tipo, texto, producto_id, cant,
+             ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_acuerdos_visita(visita_id: int) -> list[dict]:
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT a.*, p.nombre AS nombre_producto FROM visita_acuerdos a "
+            "LEFT JOIN productos p ON p.id = a.producto_id "
+            "WHERE a.visita_id=? ORDER BY a.id", (visita_id,)).fetchall()
+    return [dict(f) for f in filas]
+
+
+def eliminar_acuerdo_visita(acuerdo_id: int) -> None:
+    with _conexion() as con:
+        con.execute("DELETE FROM visita_acuerdos WHERE id=?",
+                    (acuerdo_id,))
+
+
+# ---- checklist por visita -------------------------------------------
+def registrar_tarea_visita(visita_id: int, nombre: str,
+                           orden: int = None) -> int:
+    nombre = (nombre or "").strip()
+    if not nombre:
+        raise ValueError("Falta el nombre de la tarea.")
+    with _conexion() as con:
+        if orden is None:
+            fila = con.execute(
+                "SELECT COALESCE(MAX(orden), 0) + 1 AS siguiente "
+                "FROM visita_tareas WHERE visita_id=?",
+                (visita_id,)).fetchone()
+            orden = int(fila["siguiente"]) if fila else 1
+        cur = con.execute(
+            "INSERT INTO visita_tareas (visita_id,nombre,hecha,orden) "
+            "VALUES (?,?,0,?)", (visita_id, nombre, int(orden)))
+        return cur.lastrowid
+
+
+def listar_tareas_visita(visita_id: int) -> list[dict]:
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(
+            "SELECT * FROM visita_tareas WHERE visita_id=? "
+            "ORDER BY orden, id", (visita_id,))]
+
+
+def marcar_tarea(tarea_id: int, hecha: bool) -> None:
+    with _conexion() as con:
+        con.execute("UPDATE visita_tareas SET hecha=? WHERE id=?",
+                    (1 if hecha else 0, tarea_id))
+
+
+def eliminar_tarea(tarea_id: int) -> None:
+    with _conexion() as con:
+        con.execute("DELETE FROM visita_tareas WHERE id=?", (tarea_id,))
+
+
+def crear_tareas_sugeridas(visita_id: int) -> list[str]:
+    """Agrega al checklist las tareas sugeridas que la visita no tenga aún.
+
+    Devuelve los nombres agregados (vacío si ya estaban todas).
+    """
+    existentes = {normalizar_texto(t["nombre"])
+                  for t in listar_tareas_visita(visita_id)}
+    agregadas = []
+    for nombre in TAREAS_SUGERIDAS:
+        if normalizar_texto(nombre) not in existentes:
+            registrar_tarea_visita(visita_id, nombre)
+            agregadas.append(nombre)
+    return agregadas
+
+
+# ---- datos del POD ---------------------------------------------------
+def _entero_o_none(valor, que: str):
+    if valor is None or (isinstance(valor, str) and not valor.strip()):
+        return None
+    try:
+        entero = int(valor)
+    except (TypeError, ValueError):
+        raise ValueError(f"{que} inválido: usa un número entero.")
+    if entero < 0:
+        raise ValueError(f"{que} no puede ser negativo.")
+    return entero
+
+
+def _fecha_iso_o_none(valor, que: str):
+    if valor is None or (isinstance(valor, str) and not valor.strip()):
+        return None
+    texto = str(valor).strip()
+    try:
+        datetime.strptime(texto, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"{que} inválida: usa AAAA-MM-DD.")
+    return texto
+
+
+def guardar_pod(visita_id: int, numero_factura: str = None, monto=None,
+                unidades=None, fecha_factura: str = None,
+                fecha_recibida: str = None, paginas=None,
+                paginas_factura=None) -> int:
+    """Guarda (crea o reemplaza) los datos del POD de una visita.
+
+    Un POD por visita (la foto vive en recibos_visita). ``paginas`` es
+    cuántas se subieron y ``paginas_factura`` cuántas dice la factura (si
+    se conoce): con eso el reporte reclama la página faltante. Si todo
+    viene vacío, se borra el registro y devuelve 0.
+    """
+    monto_num = _monto_o_none(monto) if monto is not None else None
+    unidades_num = _entero_o_none(unidades, "Unidades")
+    paginas_num = _entero_o_none(paginas, "Páginas")
+    paginas_fact_num = _entero_o_none(paginas_factura,
+                                      "Páginas de la factura")
+    fecha_fact = _fecha_iso_o_none(fecha_factura, "Fecha de factura")
+    fecha_rec = _fecha_iso_o_none(fecha_recibida, "Fecha de recibido")
+    factura = (str(numero_factura).strip() or None
+               if numero_factura is not None else None)
+    vacio = all(v is None for v in (factura, monto_num, unidades_num,
+                                    fecha_fact, fecha_rec, paginas_num,
+                                    paginas_fact_num))
+    with _conexion() as con:
+        fila = con.execute("SELECT id FROM pods WHERE visita_id=?",
+                           (visita_id,)).fetchone()
+        if vacio:
+            if fila:
+                con.execute("DELETE FROM pods WHERE id=?", (fila["id"],))
+            return 0
+        datos = (factura, monto_num, unidades_num, fecha_fact, fecha_rec,
+                 paginas_num, paginas_fact_num, ahora().isoformat())
+        if fila:
+            con.execute(
+                "UPDATE pods SET numero_factura=?,monto=?,unidades=?,"
+                "fecha_factura=?,fecha_recibida=?,paginas=?,"
+                "paginas_factura=?,momento=? WHERE id=?",
+                datos + (fila["id"],))
+            return int(fila["id"])
+        cur = con.execute(
+            "INSERT INTO pods (visita_id,numero_factura,monto,unidades,"
+            "fecha_factura,fecha_recibida,paginas,paginas_factura,momento) "
+            "VALUES (?,?,?,?,?,?,?,?,?)", (visita_id,) + datos)
+        return cur.lastrowid
+
+
+def obtener_pod(visita_id: int):
+    """Datos del POD de la visita (o None). La foto está en recibos_visita."""
+    with _conexion() as con:
+        fila = con.execute("SELECT * FROM pods WHERE visita_id=?",
+                           (visita_id,)).fetchone()
+    return dict(fila) if fila else None
+
+
+def eliminar_pod(visita_id: int) -> None:
+    with _conexion() as con:
+        con.execute("DELETE FROM pods WHERE visita_id=?", (visita_id,))
+
+
+def marcar_solo_venta(visita_id: int, solo_venta: bool) -> None:
+    """Marca la visita como "solo venta": no se le exige POD."""
+    with _conexion() as con:
+        con.execute("UPDATE visitas SET solo_venta=? WHERE id=?",
+                    (1 if solo_venta else 0, visita_id))
 
 
 # ------------------------------------------- sucesos por visita (B5)
