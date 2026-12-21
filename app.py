@@ -1023,6 +1023,20 @@ def bloque_gastos(yo: dict, fecha: str, propio: bool = True) -> None:
 
     # Nivel 1: escribir/dictar en palabras y precargar el formulario.
     prop = st.session_state.get(f"gasto_prop_{fecha}")
+    # Dictado por voz (el navegador transcribe y devuelve el texto).
+    try:
+        from componentes.microfono import transcribir_voz
+        voz = transcribir_voz(idioma="es-ES", key=f"voz_{fecha}")
+        if isinstance(voz, dict):
+            if voz.get("texto"):
+                st.session_state[f"nl_gasto_{fecha}"] = voz["texto"]
+                st.rerun()
+            elif voz.get("error"):
+                st.caption("El dictado por voz no está disponible en este "
+                           "navegador (usá Chrome en Android o Safari en "
+                           "iPhone).")
+    except Exception:
+        pass
     texto_nl = st.text_input(
         "Describí el gasto con tus palabras (opcional)",
         key=f"nl_gasto_{fecha}",

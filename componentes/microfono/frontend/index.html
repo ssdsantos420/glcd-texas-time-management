@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+    #boton {
+      background: #0D47A1; color: #fff; border: none;
+      border-radius: 8px; padding: 10px 16px; font-size: 15px;
+      cursor: pointer; width: 100%;
+    }
+    #boton.escuchando { background: #1B7F3B; }
+    #estado { margin-top: 6px; font-size: 12px; color: #6B7280; }
+  </style>
+</head>
+<body>
+  <button id="boton">Dictar gasto</button>
+  <div id="estado"></div>
+  <script>
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    function enviar(valor) { Streamlit.setComponentValue(valor); }
+
+    function alRender(event) {
+      const args = (event.detail && event.detail.args) || {};
+      const idioma = args.idioma || "es-ES";
+      const boton = document.getElementById("boton");
+      const estado = document.getElementById("estado");
+
+      if (!SR) {
+        estado.textContent = "Este navegador no soporta dictado. Usá Chrome.";
+        boton.disabled = true;
+        Streamlit.setFrameHeight(60);
+        return;
+      }
+
+      estado.textContent = "Tocá el botón y hablá";
+      boton.disabled = false;
+
+      boton.onclick = function () {
+        try {
+          const rec = new SR();
+          rec.lang = idioma;
+          rec.interimResults = false;
+          rec.maxAlternatives = 1;
+          boton.classList.add("escuchando");
+          estado.textContent = "Escuchando… hablá";
+          rec.onresult = function (e) {
+            const texto = e.results[0][0].transcript;
+            boton.classList.remove("escuchando");
+            estado.textContent = "Listo: " + texto;
+            enviar({ texto: texto });
+          };
+          rec.onerror = function (e) {
+            boton.classList.remove("escuchando");
+            estado.textContent = "No se pudo escuchar: " + (e.error || "?");
+            enviar({ error: e.error || "desconocido" });
+          };
+          rec.onend = function () {
+            boton.classList.remove("escuchando");
+          };
+          rec.start();
+        } catch (err) {
+          estado.textContent = "El micrófono no está disponible en este navegador.";
+          enviar({ error: "no_soportado" });
+        }
+      };
+      Streamlit.setFrameHeight(60);
+    }
+
+    Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, alRender);
+    Streamlit.setFrameHeight(60);
+  </script>
+</body>
+</html>
