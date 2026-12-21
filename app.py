@@ -1021,13 +1021,44 @@ def bloque_gastos(yo: dict, fecha: str, propio: bool = True) -> None:
     else:
         st.info("Sin gastos cargados este día.")
 
+    # Nivel 1: escribir/dictar en palabras y precargar el formulario.
+    prop = st.session_state.get(f"gasto_prop_{fecha}")
+    texto_nl = st.text_input(
+        "Describí el gasto con tus palabras (opcional)",
+        key=f"nl_gasto_{fecha}",
+        placeholder="gasolina 30 dolares en la I-35")
+    if st.button("Interpretar", key=f"interp_{fecha}"):
+        import nl_ligero
+        p = nl_ligero.interpretar_gasto(texto_nl)
+        if p is None:
+            st.warning("No pude interpretarlo. Completá los campos a mano.")
+        else:
+            st.session_state[f"gasto_prop_{fecha}"] = p
+            st.rerun()
+    if prop:
+        resumen = f"Propuesta: {prop['concepto']}"
+        resumen += (f" · ${prop['monto']:,.2f}"
+                    if prop["monto"] is not None else " · sin monto")
+        if prop.get("descripcion"):
+            resumen += f" · {prop['descripcion']}"
+        st.caption(resumen)
+
     foto = capturar_foto("Foto del recibo (opcional)", f"gasto_foto_{fecha}")
     with st.form(f"form_gasto_{fecha}", clear_on_submit=True):
-        concepto = st.selectbox("Concepto", db.CONCEPTOS_GASTO)
-        monto = st.text_input("Monto (USD)",
-                              help="Dejalo vacío si falta el recibo; queda "
-                                   "'pendiente de confirmar'.")
-        descripcion = st.text_input("Descripción")
+        idx_concepto = (db.CONCEPTOS_GASTO.index(prop["concepto"])
+                        if prop and prop["concepto"] in db.CONCEPTOS_GASTO
+                        else 0)
+        concepto = st.selectbox("Concepto", db.CONCEPTOS_GASTO,
+                                index=idx_concepto)
+        monto = st.text_input(
+            "Monto (USD)",
+            value=(str(prop["monto"])
+                   if prop and prop["monto"] is not None else ""),
+            help="Dejalo vacío si falta el recibo; queda "
+                 "'pendiente de confirmar'.")
+        descripcion = st.text_input(
+            "Descripción",
+            value=(prop or {}).get("descripcion") or "")
         if st.form_submit_button("Agregar gasto"):
             try:
                 gid = db.crear_gasto(yo["id"], fecha, concepto,
@@ -1036,6 +1067,7 @@ def bloque_gastos(yo: dict, fecha: str, propio: bool = True) -> None:
                     datos = imagenes.comprimir_recibo(foto.getvalue())
                     db.crear_foto_gasto(gid, datos,
                                         foto.type or "image/jpeg")
+                st.session_state.pop(f"gasto_prop_{fecha}", None)
                 st.success("Gasto agregado.")
                 st.rerun()
             except ValueError as exc:
