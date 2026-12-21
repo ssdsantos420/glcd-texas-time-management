@@ -141,7 +141,8 @@ _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "ajustes_millas", "sucesos_visita",
                             "fotos_suceso", "productos", "visita_productos",
                             "visita_acuerdos", "visita_tareas", "pods",
-                            "gastos", "gastos_fotos", "eventos_dia"})
+                            "gastos", "gastos_fotos", "eventos_dia",
+                            "notas_rapidas"})
 
 
 def _sentencias(guion: str):
@@ -653,6 +654,16 @@ CREATE TABLE IF NOT EXISTS eventos_dia (
     titulo TEXT NOT NULL,
     texto TEXT,
     momento TEXT NOT NULL
+);
+-- Bloque 11: notas rápidas para capturar ahora y clasificar después
+-- (el dueño procrastina: la captura no puede exigir nada).
+CREATE TABLE IF NOT EXISTS notas_rapidas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    usuario_id INTEGER NOT NULL,
+    texto TEXT NOT NULL,
+    estado TEXT NOT NULL DEFAULT 'pendiente',
+    creado TEXT NOT NULL,
+    procesado TEXT
 );
 """
 
@@ -1616,6 +1627,59 @@ def listar_eventos_dia(fecha: str = None, uid: int = None) -> list[dict]:
     sql += " ORDER BY momento, id"
     with _conexion() as con:
         return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+# ---------------------------------------------------- notas rápidas (bloque 11)
+def crear_nota_rapida(uid: int, texto: str) -> int:
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("La nota está vacía.")
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO notas_rapidas (usuario_id,texto,estado,creado) "
+            "VALUES (?,?,'pendiente',?)", (uid, texto, ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_notas_rapidas(estado: str = None, uid: int = None) -> list[dict]:
+    sql = "SELECT * FROM notas_rapidas"
+    filtros, params = [], []
+    if estado:
+        filtros.append("estado=?")
+        params.append(estado)
+    if uid is not None:
+        filtros.append("usuario_id=?")
+        params.append(uid)
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY creado DESC, id DESC"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+def cambiar_estado_nota(nota_id: int, estado: str) -> None:
+    if estado not in ("pendiente", "convertida", "descartada"):
+        raise ValueError("Estado de nota no válido.")
+    with _conexion() as con:
+        con.execute(
+            "UPDATE notas_rapidas SET estado=?, procesado=? WHERE id=?",
+            (estado, ahora().isoformat() if estado != "pendiente" else None,
+             nota_id))
+
+
+def contar_notas_pendientes(fecha: str = None, uid: int = None) -> int:
+    """Notas pendientes, opcionalmente de un día (por la fecha de captura)."""
+    sql = "SELECT COUNT(*) AS n FROM notas_rapidas WHERE estado='pendiente'"
+    params: list = []
+    if fecha:
+        sql += " AND creado LIKE ?"
+        params.append(fecha + "%")
+    if uid is not None:
+        sql += " AND usuario_id=?"
+        params.append(uid)
+    with _conexion() as con:
+        fila = con.execute(sql, tuple(params)).fetchone()
+    return fila["n"] if fila else 0
 
 
 # ------------------------------------------------------------ KPIs

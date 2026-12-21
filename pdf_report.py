@@ -935,6 +935,10 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
     _seccion(pdf, "Totales", alto_despues=55)
     _totales_comprobantes(pdf, len(visitas), confirmadas)
     _totales_millas(pdf, millas)
+    pendientes = db.contar_notas_pendientes(fecha, merch_id)
+    if pendientes:
+        _nota(pdf, f"Quedan {pendientes} nota(s) rápida(s) de ese día sin "
+                   "clasificar.")
     _nota(pdf, "Generado automáticamente por el sistema de merchandising.")
     return bytes(pdf.output())
 

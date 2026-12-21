@@ -1114,6 +1114,94 @@ def bloque_eventos(yo: dict, fecha: str, propio: bool = True) -> None:
 
 
 
+def bloque_nota_rapida(yo: dict) -> None:
+    """Captura sin clasificar: hablar o escribir ahora, ordenar después.
+
+    Va en la barra lateral para estar siempre a mano. No pide fecha, tienda
+    ni categoría: el dueño procrastina y la captura no puede exigir nada.
+    """
+    with st.sidebar:
+        with st.expander("Nota rápida", expanded=False):
+            try:
+                from componentes.microfono import transcribir_voz
+                voz = transcribir_voz(idioma="es-ES", key="voz_nota")
+                if isinstance(voz, dict) and voz.get("texto"):
+                    st.session_state["nota_rapida_texto"] = voz["texto"]
+                    st.rerun()
+            except Exception:
+                pass
+            texto = st.text_area(
+                "Capturá sin clasificar",
+                key="nota_rapida_texto",
+                placeholder="el lunes gasoliné 40 dólares en la I-10",
+                height=68)
+            if st.button("Guardar nota", width="stretch"):
+                try:
+                    db.crear_nota_rapida(yo["id"], texto)
+                    st.session_state["nota_rapida_texto"] = ""
+                    st.success("Nota guardada en pendientes.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+
+def bloque_pendientes(yo: dict) -> None:
+    """Bandeja de notas sin clasificar: interpretar, convertir o descartar."""
+    es_admin = yo["rol"].lower() == "admin"
+    notas = db.listar_notas_rapidas("pendiente",
+                                    None if es_admin else yo["id"])
+    if not notas:
+        st.info("No hay notas pendientes.")
+        return
+    usuarios = {u["id"]: u for u in db.listar_usuarios()}
+    st.caption(f"{len(notas)} nota(s) sin clasificar. Procesalas cuando "
+               "quieras: no se pierden.")
+    for n in notas:
+        quien = usuarios.get(n["usuario_id"], {}).get("nombre", "?")
+        creada = (n["creado"] or "")[:16].replace("T", " ")
+        with st.expander(f"{creada} · {quien} · {n['texto'][:50]}"):
+            st.write(n["texto"])
+            prop = st.session_state.get(f"prop_nota_{n['id']}")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                if st.button("Interpretar", key=f"inp_{n['id']}"):
+                    import nl_ligero
+                    p = nl_ligero.interpretar_gasto(n["texto"])
+                    st.session_state[f"prop_nota_{n['id']}"] = (
+                        {"falla": True} if p is None else p)
+                    st.rerun()
+            if prop:
+                if prop.get("falla"):
+                    st.warning("No se pudo interpretar como gasto.")
+                else:
+                    st.caption(
+                        f"Propuesta: {prop['concepto']}"
+                        + (f" · ${prop['monto']:,.2f}"
+                           if prop["monto"] is not None else " · sin monto")
+                        + (f" · {prop['descripcion']}"
+                           if prop.get("descripcion") else ""))
+                    if st.button("Guardar como gasto de hoy",
+                                 key=f"gastar_{n['id']}"):
+                        try:
+                            db.crear_gasto(n["usuario_id"], db.hoy(),
+                                           prop["concepto"], prop["monto"],
+                                           prop.get("descripcion"))
+                            db.cambiar_estado_nota(n["id"], "convertida")
+                            st.session_state.pop(f"prop_nota_{n['id']}",
+                                                 None)
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+            with c2:
+                if st.button("Convertida", key=f"ok_{n['id']}"):
+                    db.cambiar_estado_nota(n["id"], "convertida")
+                    st.rerun()
+            with c3:
+                if st.button("Descartar", key=f"del_{n['id']}"):
+                    db.cambiar_estado_nota(n["id"], "descartada")
+                    st.rerun()
+
+
 def bloque_credito_tienda(yo: dict, ruta) -> None:
     """Etapa B: el merchandiser registra el crédito desde la tienda.
 
@@ -1686,6 +1774,12 @@ def vista_admin(yo: dict) -> None:
         bloque_gastos(yo, fg, propio=propio_g)
         bloque_eventos(yo, fg, propio=propio_g)
 
+        st.divider()
+        st.subheader("Pendientes (notas rápidas)")
+        st.caption("Lo que capturaste sin clasificar, para ordenar cuando "
+                   "quieras.")
+        bloque_pendientes(yo)
+
     with pestaña5:
         st.subheader("📍 Ubicaciones y asistencia de hoy")
         st.caption("El GPS registra clock in/out y visitas. Informa a tu "
@@ -2118,6 +2212,8 @@ def vista_merch(yo: dict) -> None:
     # Los gastos son del DÍA, no de la ruta: se ven y se cargan aunque hoy
     # no haya ruta asignada (por ejemplo un día de viaje).
     bloque_gastos(yo, db.hoy())
+    st.divider()
+    bloque_pendientes(yo)
     st.divider()
 
     if ruta is None:
@@ -2615,6 +2711,7 @@ def main() -> None:
         return
     yo = st.session_state["usuario"]
     bloque_mi_cuenta(yo)
+    bloque_nota_rapida(yo)
     _vista_con_rescate(yo)
 
 
