@@ -2115,6 +2115,11 @@ def vista_merch(yo: dict) -> None:
 
     st.divider()
 
+    # Los gastos son del DÍA, no de la ruta: se ven y se cargan aunque hoy
+    # no haya ruta asignada (por ejemplo un día de viaje).
+    bloque_gastos(yo, db.hoy())
+    st.divider()
+
     if ruta is None:
         st.warning("Aún no tienes ruta asignada para hoy.")
     else:
@@ -2490,9 +2495,6 @@ def vista_merch(yo: dict) -> None:
 
         st.divider()
         bloque_credito_tienda(yo, ruta)
-
-        st.divider()
-        bloque_gastos(yo, db.hoy())
 
         st.divider()
         bloque_sucesos_anteriores(yo)
