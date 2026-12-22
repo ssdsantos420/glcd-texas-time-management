@@ -97,7 +97,8 @@ producción revisa el diff antes de desplegar.
 Cada pieza grande tiene su spec en `docs/`:
 
 - `BLOQUE7_expediente.md` — expediente de tienda + reporte automático del día
-  (EN CURSO: quedan UI de visita y el botón "Generar reporte del día").
+  (HECHO: ficha de visita en merch y admin, mapeo de no reconocidos y botón
+  "Generar reporte del día" con copia y descarga `.txt`).
 - `BLOQUE7.1_sesion.md` — "Recordar este dispositivo" (sesión 30 días).
 - `BLOQUE8_planograma_ordenes.md` — planograma, auditoría y órdenes con texto
   para WhatsApp.
@@ -106,5 +107,5 @@ Cada pieza grande tiene su spec en `docs/`:
 - `BLOQUE10_gastos_reportes.md` — gastos y reportes de días sin ruta (HECHO).
 - Pendiente sin spec: respaldos (ZIP de datos + imágenes + manifiesto sha256).
 
-Estado verificado: 287 pruebas OK, catálogo 204 productos, gastos con voz e
+Estado verificado: 290 pruebas OK, catálogo 204 productos, gastos con voz e
 intérprete, notas rápidas con bandeja de pendientes.

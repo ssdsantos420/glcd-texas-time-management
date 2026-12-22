@@ -1,6 +1,8 @@
 """app.py — Streamlit: panel de merchandising (Admin + Merchandiser)."""
 from __future__ import annotations
 
+import hashlib
+import html as _html
 import json
 import os
 import time
@@ -1422,8 +1424,10 @@ def vista_admin(yo: dict) -> None:
                     st.session_state["reporte_dia_txt"] = texto_e
                     st.session_state["reporte_dia_nombre"] = (
                         f"reporte_dia_{dia_e}_{m_e['usuario']}.txt")
+                    st.session_state["reporte_dia_meta"] = (m_e["id"], dia_e)
             texto_rep = st.session_state.get("reporte_dia_txt")
-            if texto_rep:
+            meta_rep = st.session_state.get("reporte_dia_meta")
+            if texto_rep and meta_rep == (m_e["id"], dia_e):
                 st.code(texto_rep, language=None)
                 _boton_copiar(texto_rep)
                 st.download_button(
@@ -1432,6 +1436,27 @@ def vista_admin(yo: dict) -> None:
                     file_name=st.session_state.get(
                         "reporte_dia_nombre", "reporte_dia.txt"),
                     mime="text/plain", key="dl_reporte_dia")
+            elif texto_rep:
+                st.caption(
+                    f"Cambiaste el merchandiser o la fecha: pulsá "
+                    f"«Generar reporte del día» para armar el de "
+                    f"{m_e['nombre']} ({dia_e}).")
+
+            # --- Ficha de visita (admin) -------------------------------
+            ruta_e = db.obtener_ruta_del_dia(m_e["id"], dia_e)
+            visitas_e = db.listar_visitas(ruta_e["id"]) if ruta_e else []
+            with st.expander("Ficha de visita (checklist, productos, "
+                             "acuerdos y POD)"):
+                if not visitas_e:
+                    st.info("Ese día no tiene visitas registradas.")
+                else:
+                    v_e = st.selectbox(
+                        "Visita", visitas_e,
+                        format_func=lambda v: (
+                            f"{v['tienda']} · {v['hora_inicio']}-"
+                            f"{v['hora_fin']}"),
+                        key=f"exp_visita_adm_{m_e['id']}_{dia_e}")
+                    _expediente_visita(yo, v_e, f"adm_{v_e['id']}")
 
         st.divider()
         st.subheader("Productos no reconocidos")
@@ -1443,7 +1468,9 @@ def vista_admin(yo: dict) -> None:
         catalogo = db.listar_productos()
         if not no_reconocidos:
             st.success("No hay productos sin reconocer.")
-        for i, item in enumerate(no_reconocidos):
+        for item in no_reconocidos:
+            clave_nr = hashlib.sha1(
+                item["texto_original"].encode("utf-8")).hexdigest()[:10]
             with st.expander(f"\"{item['texto_original']}\" · "
                              f"{item['n']} línea(s)"):
                 if catalogo:
@@ -1455,12 +1482,12 @@ def vista_admin(yo: dict) -> None:
                             if pid == 0 else
                             next(p["nombre"] for p in catalogo
                                  if p["id"] == pid)),
-                        key=f"mapa_destino_{i}")
+                        key=f"mapa_destino_{clave_nr}")
                 else:
                     st.caption("El catálogo está vacío: se va a crear un "
                                "producto nuevo con ese texto.")
                     destino = 0
-                if st.button("Mapear", key=f"btn_mapa_{i}"):
+                if st.button("Mapear", key=f"btn_mapa_{clave_nr}"):
                     try:
                         if destino == 0:
                             res = db.mapear_producto_no_reconocido(
@@ -1692,10 +1719,15 @@ def vista_admin(yo: dict) -> None:
                     format_func=lambda i: f"#{i['id']} · {i['tienda']} · "
                                           f"{i['tipo']}",
                     key="inc_tip_sel")
+                cats_inc = list(db.CATEGORIAS_INCIDENCIA)
+                cat_actual = inc_tip.get("categoria") or "otro"
+                idx_cat = (cats_inc.index(cat_actual)
+                           if cat_actual in cats_inc else cats_inc.index("otro"))
                 cat_tip = st.selectbox(
-                    "Categoría", list(db.CATEGORIAS_INCIDENCIA),
+                    "Categoría", cats_inc,
+                    index=idx_cat,
                     format_func=lambda c: db.ETIQUETAS_CATEGORIA_INCIDENCIA.get(
-                        c, c), key="inc_tip_cat")
+                        c, c), key=f"inc_tip_cat_{inc_tip['id']}")
                 if st.button("Guardar categoría", key="btn_inc_tip"):
                     try:
                         db.actualizar_categoria_incidencia(inc_tip["id"],
@@ -1909,34 +1941,39 @@ def _aviso_exp(clave: str, nivel: str, texto: str) -> None:
 
 
 def _boton_copiar(texto: str) -> None:
-    """Botón que copia el reporte al portapapeles (JS en un iframe)."""
+    """Botón que copia el reporte al portapapeles (con respaldo sin HTTPS)."""
     try:
-        from streamlit.components.v1 import html as componente
-        datos = json.dumps(texto).replace("</", "<\\/")
-        componente(
-            """
-<button id="btn-copiar-reporte" onclick="copiar()"
- style="padding:8px 14px;border-radius:8px;border:1px solid #0D47A1;
- background:#0D47A1;color:#fff;font-weight:600;cursor:pointer;">
- Copiar reporte
-</button>
-<script>
-const textoReporte = """
-            + datos
-            + """;
-function copiar() {
-  navigator.clipboard.writeText(textoReporte).then(function () {
-    document.getElementById('btn-copiar-reporte').textContent =
-      'Copiado';
-  }, function () {
-    document.getElementById('btn-copiar-reporte').textContent =
-      'No se pudo copiar: usar el boton del bloque de texto';
-  });
-}
-</script>
-""",
-            height=55,
+        escapado = _html.escape(texto)
+        doc = (
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<textarea id='rep-src' readonly "
+            "style='position:fixed;left:-9999px;top:0'>"
+            f"{escapado}</textarea>"
+            "<button id='btn-copiar-reporte' onclick='copiar()' "
+            "style='padding:8px 14px;border-radius:8px;border:1px solid #0D47A1;"
+            "background:#0D47A1;color:#fff;font-weight:600;cursor:pointer;'>"
+            "Copiar reporte</button>"
+            "<script>"
+            "function aviso(t){"
+            "document.getElementById('btn-copiar-reporte').textContent=t;}"
+            "function respaldo(el){"
+            "el.select();el.setSelectionRange(0,el.value.length);"
+            "try{aviso(document.execCommand('copy')?'Copiado':"
+            "'No se pudo copiar: usar el botón del bloque de texto');}"
+            "catch(e){aviso('No se pudo copiar: usar el botón del bloque de texto');}}"
+            "function copiar(){"
+            "var el=document.getElementById('rep-src');"
+            "if(navigator.clipboard&&navigator.clipboard.writeText){"
+            "navigator.clipboard.writeText(el.value).then("
+            "function(){aviso('Copiado');},function(){respaldo(el);});}"
+            "else{respaldo(el);}}"
+            "</script></body></html>"
         )
+        if hasattr(st, "iframe"):
+            st.iframe(doc, height=52)
+        else:
+            from streamlit.components.v1 import html as componente
+            componente(doc, height=55)
     except Exception:
         pass
 
@@ -1951,9 +1988,12 @@ def _expediente_visita(yo: dict, visita: dict, clave: str) -> None:
     aviso = st.session_state.pop(f"exp_msg_{clave}", None)
     if aviso:
         nivel, texto = aviso
-        (st.success(texto) if nivel == "ok"
-         else st.warning(texto) if nivel == "aviso"
-         else st.info(texto))
+        if nivel == "ok":
+            st.success(texto)
+        elif nivel == "aviso":
+            st.warning(texto)
+        else:
+            st.info(texto)
 
     # --- Checklist -----------------------------------------------------
     st.markdown("**Checklist de tareas**")
@@ -2016,7 +2056,7 @@ def _expediente_visita(yo: dict, visita: dict, clave: str) -> None:
         texto_prod = st.text_input(
             "Producto (como lo dicta el POD o la tienda)",
             key=f"prod_texto_{clave}")
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         cantidad_prod = c1.number_input(
             "Cantidad", min_value=0.01, step=1.0, value=1.0,
             key=f"prod_cant_{clave}")
@@ -2145,12 +2185,16 @@ def _expediente_visita(yo: dict, visita: dict, clave: str) -> None:
             key=f"pod_pagf_{clave}")
         if st.form_submit_button("Guardar datos del POD"):
             try:
-                db.guardar_pod(vid, factura, monto, unidades, fecha_fact,
-                               fecha_rec, paginas, paginas_fact)
+                guardado = db.guardar_pod(
+                    vid, factura, monto, unidades, fecha_fact,
+                    fecha_rec, paginas, paginas_fact)
             except Exception as exc:
                 st.error(str(exc))
             else:
-                _aviso_exp(clave, "ok", "Datos del POD guardados.")
+                _aviso_exp(
+                    clave, "ok",
+                    "Datos del POD guardados."
+                    if guardado else "Datos del POD borrados.")
                 st.rerun()
     st.checkbox("Solo venta (no se exige POD)",
                 value=bool(visita.get("solo_venta")),
@@ -2422,8 +2466,10 @@ def vista_merch(yo: dict) -> None:
         aviso_visita = st.session_state.pop("visita_aviso", None)
         if aviso_visita:
             tipo_aviso, texto_aviso = aviso_visita
-            (st.info(texto_aviso) if tipo_aviso == "info"
-             else st.success(texto_aviso))
+            if tipo_aviso == "info":
+                st.info(texto_aviso)
+            else:
+                st.success(texto_aviso)
 
         visitas = db.listar_visitas(ruta["id"])
         if visitas:
@@ -2488,7 +2534,7 @@ def vista_merch(yo: dict) -> None:
                 "Visita a completar", visitas,
                 format_func=lambda v: f"{v['tienda']} · {v['hora_inicio']}",
                 key="exp_visita_merch")
-            _expediente_visita(yo, visita_exp, "merch")
+            _expediente_visita(yo, visita_exp, f"merch_{visita_exp['id']}")
 
             # --- Registrar incidencia (SIN st.form: los uploaders de
             # fotos no están permitidos dentro de forms en Streamlit)

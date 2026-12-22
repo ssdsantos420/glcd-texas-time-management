@@ -19,13 +19,24 @@ de otra prueba y la búsqueda parcial quedaría (legítimamente) ambigua.
 """
 from __future__ import annotations
 
+import gc
 import unittest
+import warnings
+from pathlib import Path
 from uuid import uuid4
 
 import tests  # noqa: F401  (SQLite temporal, sin OSRM)
 
+try:
+    from streamlit.testing.v1 import AppTest
+    APPTEST_DISPONIBLE = True
+except Exception:  # pragma: no cover
+    APPTEST_DISPONIBLE = False
+
 import database as db
 import expediente
+
+APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 
 FECHA = "2026-12-14"
 D1 = "100 First St"
@@ -423,6 +434,191 @@ class ReporteDiaTests(B7Base):
         self.assertIn("sin ruta asignada", texto)
         self.assertIn("Sin visitas registradas", texto)
         self.assertIn("Sin pendientes", texto)
+
+    def test_cancelada_con_pod_no_descuadra_totales(self):
+        v1 = self._visita(D1, "09:00", "09:30")
+        v2 = self._visita(D2, "10:00", "10:15", tipo="Cancelada")
+        db.guardar_pod(v1, "F-10", "100.00", 4)
+        db.guardar_pod(v2, "F-CANC", "999.00", 50)
+        self._marcaje_in()
+        texto = expediente.generar_reporte_dia(self.uid, FECHA)
+        self.assertIn("Total POD: $100.00 · 4 unidades · "
+                      "1 de 1 tiendas visitadas con POD", texto)
+        self.assertNotIn("999.00", texto)
+
+
+@unittest.skipUnless(APPTEST_DISPONIBLE,
+                     "streamlit.testing.v1.AppTest no disponible")
+class Bloque7UiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        db.init_db("AdminTest2026!")
+
+    def setUp(self):
+        self.sufijo = uuid4().hex[:8]
+        self.pw = "Bloque7_2026#"
+        self.admin_user = "b7ua_" + self.sufijo
+        self.m1_user = "b7u1_" + self.sufijo
+        self.m2_user = "b7u2_" + self.sufijo
+        self.admin_id = db.crear_usuario(
+            f"Admin UI {self.sufijo}", self.admin_user, "Admin", self.pw)
+        self.m1_id = db.crear_usuario(
+            f"Merch Uno {self.sufijo}", self.m1_user, "Merchandiser", self.pw)
+        self.m2_id = db.crear_usuario(
+            f"Merch Dos {self.sufijo}", self.m2_user, "Merchandiser", self.pw)
+        self.hoy = db.hoy()
+        self.ruta = db.asignar_ruta_estructurada(
+            self.m1_id, self.hoy,
+            [{"numero": "#101", "direccion": f"101 Oak {self.sufijo}",
+              "accion": "", "contacto": ""},
+             {"numero": "#202", "direccion": f"202 Elm {self.sufijo}",
+              "accion": "", "contacto": ""}],
+            admin_id=self.admin_id)
+        self.d1 = f"101 Oak {self.sufijo}"
+        self.d2 = f"202 Elm {self.sufijo}"
+        self.v1 = db.registrar_visita(
+            self.ruta, self.d1, "09:00", "09:30", "Auditoría", None)
+        self.v2 = db.registrar_visita(
+            self.ruta, self.d2, "10:00", "10:30", "Regular", None)
+        db.guardar_pod(self.v1, f"FA-{self.sufijo}", "500.00", 10,
+                       self.hoy, self.hoy, 1, 2)
+        db.marcar_solo_venta(self.v1, True)
+        db.guardar_pod(self.v2, f"FB-{self.sufijo}", "250.00", 5,
+                       self.hoy, self.hoy, 1, 1)
+        self.prod_id = db.crear_producto(f"CamphorUI{self.sufijo}")
+
+    def _app_como(self, usuario: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            gc.collect()
+        at = AppTest.from_file(APP_PATH, default_timeout=60)
+        at.session_state["usuario"] = db.autenticar(usuario, self.pw)
+        at.run()
+        self.assertEqual(at.exception, [], "La app lanzó una excepción")
+        return at
+
+    def _por_key(self, elementos, key: str):
+        return next(e for e in elementos if getattr(e, "key", None) == key)
+
+    def test_ficha_merch_aisla_visitas_y_guarda_campos(self):
+        at = self._app_como(self.m1_user)
+        k1 = f"merch_{self.v1}"
+        k2 = f"merch_{self.v2}"
+        self.assertEqual(
+            self._por_key(at.text_input, f"pod_factura_{k1}").value,
+            f"FA-{self.sufijo}")
+        self.assertTrue(
+            self._por_key(at.checkbox, f"solo_venta_{k1}").value)
+
+        # Cambiar a la visita 2 no debe filtrar factura ni solo_venta de v1.
+        self._por_key(at.selectbox, "exp_visita_merch").select_index(1).run()
+        self.assertEqual(at.exception, [])
+        self.assertEqual(
+            self._por_key(at.text_input, f"pod_factura_{k2}").value,
+            f"FB-{self.sufijo}")
+        self.assertFalse(
+            self._por_key(at.checkbox, f"solo_venta_{k2}").value)
+
+        # Tareas sugeridas + tarea propia.
+        self._por_key(at.button, f"tareas_sug_{k2}").click().run()
+        self.assertEqual(at.exception, [])
+        self.assertEqual(len(db.listar_tareas_visita(self.v2)),
+                         len(db.TAREAS_SUGERIDAS))
+        self._por_key(at.text_input, f"tarea_nueva_{k2}").set_value(
+            "Revisar cabecera")
+        next(b for b in at.button if b.label == "Agregar tarea").click().run()
+        self.assertEqual(at.exception, [])
+        self.assertTrue(any(t["nombre"] == "Revisar cabecera"
+                            for t in db.listar_tareas_visita(self.v2)),
+                        f"errores={at.error} tareas={db.listar_tareas_visita(self.v2)}")
+
+        # Producto reconocido y no reconocido (no se corrige en silencio).
+        self._por_key(at.text_input, f"prod_texto_{k2}").set_value(
+            f"camphorui{self.sufijo}")
+        self._por_key(at.number_input, f"prod_cant_{k2}").set_value(3.0)
+        self._por_key(at.selectbox, f"prod_estado_{k2}").set_value("trabajado")
+        next(b for b in at.button
+             if b.label == "Agregar producto").click().run()
+        raro = f"MuttonUI{self.sufijo}"
+        self._por_key(at.text_input, f"prod_texto_{k2}").set_value(raro)
+        self._por_key(at.selectbox, f"prod_estado_{k2}").set_value("pedido")
+        next(b for b in at.button
+             if b.label == "Agregar producto").click().run()
+        self.assertEqual(at.exception, [])
+        lineas = db.listar_productos_visita(self.v2)
+        self.assertEqual(len(lineas), 2)
+        self.assertTrue(lineas[0]["reconocido"])
+        self.assertFalse(lineas[1]["reconocido"])
+        self.assertEqual(lineas[1]["texto_original"], raro)
+        self.assertTrue(any("Producto no reconocido" in w.value
+                            for w in at.warning))
+
+        # Acuerdo.
+        self._por_key(at.selectbox, f"acuerdo_tipo_{k2}").set_value("programa")
+        self._por_key(at.text_input, f"acuerdo_texto_{k2}").set_value(
+            "Programa invierno")
+        next(b for b in at.button
+             if b.label == "Agregar acuerdo").click().run()
+        self.assertEqual(at.exception, [])
+        self.assertEqual(len(db.listar_acuerdos_visita(self.v2)), 1)
+
+        # Limpiar campos del POD borra el registro.
+        for campo in ("pod_factura", "pod_monto", "pod_unidades", "pod_ff",
+                      "pod_fr", "pod_pag", "pod_pagf"):
+            self._por_key(at.text_input, f"{campo}_{k2}").set_value("")
+        next(b for b in at.button
+             if b.label == "Guardar datos del POD").click().run()
+        self.assertEqual(at.exception, [])
+        self.assertIsNone(db.obtener_pod(self.v2))
+        self.assertTrue(any("borrados" in s.value for s in at.success))
+
+    def test_admin_reporte_dia_ficha_y_mapeo(self):
+        import hashlib
+        t1 = f"DesconocidoA{self.sufijo}"
+        t2 = f"DesconocidoB{self.sufijo}"
+        db.registrar_producto_visita(self.v1, t1, 2, "pedido")
+        db.registrar_producto_visita(self.v1, t2, 3, "pedido")
+
+        at = self._app_como(self.admin_user)
+        # Seleccionar m1 explícitamente (el orden alfabético puede variar).
+        sel_m = self._por_key(at.selectbox, "exp_merch")
+        idx_m1 = next(i for i, u in enumerate(sel_m.options)
+                      if f"Merch Uno {self.sufijo}" in str(u))
+        idx_m2 = next(i for i, u in enumerate(sel_m.options)
+                      if f"Merch Dos {self.sufijo}" in str(u))
+        sel_m.select_index(idx_m1).run()
+        self._por_key(at.button, "btn_reporte_dia").click().run()
+        self.assertEqual(at.exception, [])
+        self.assertEqual(len(at.code), 1)
+        self.assertIn(self.d1, at.code[0].value)
+        self.assertIn(t1, at.code[0].value)
+        self.assertIn("Total POD: $750.00", at.code[0].value)
+
+        # Cambiar de merchandiser oculta el reporte viejo.
+        self._por_key(at.selectbox, "exp_merch").select_index(idx_m2).run()
+        self.assertEqual(len(at.code), 0)
+        self.assertTrue(any("Cambiaste el merchandiser o la fecha" in c.value
+                            for c in at.caption))
+
+        # Volver a m1 y verificar ficha de visita del admin.
+        self._por_key(at.selectbox, "exp_merch").select_index(idx_m1).run()
+        self.assertEqual(
+            self._por_key(at.text_input, f"pod_factura_adm_{self.v1}").value,
+            f"FA-{self.sufijo}")
+
+        # Mapear sólo t1 con clave determinista sin afectar t2.
+        h1 = hashlib.sha1(t1.encode("utf-8")).hexdigest()[:10]
+        h2 = hashlib.sha1(t2.encode("utf-8")).hexdigest()[:10]
+        self._por_key(at.selectbox, f"mapa_destino_{h1}").set_value(
+            self.prod_id).run()
+        self.assertEqual(
+            self._por_key(at.selectbox, f"mapa_destino_{h2}").value, 0)
+        self._por_key(at.button, f"btn_mapa_{h1}").click().run()
+        self.assertEqual(at.exception, [])
+        pendientes = [n["texto_original"]
+                      for n in db.productos_no_reconocidos()]
+        self.assertNotIn(t1, pendientes)
+        self.assertIn(t2, pendientes)
 
 
 if __name__ == "__main__":
