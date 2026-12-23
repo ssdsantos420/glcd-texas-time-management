@@ -142,7 +142,8 @@ _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "fotos_suceso", "productos", "visita_productos",
                             "visita_acuerdos", "visita_tareas", "pods",
                             "gastos", "gastos_fotos", "eventos_dia",
-                            "notas_rapidas"})
+                            "notas_rapidas", "sesiones_dispositivo",
+                            "novedades"})
 
 
 def _sentencias(guion: str):
@@ -665,6 +666,28 @@ CREATE TABLE IF NOT EXISTS notas_rapidas (
     creado TEXT NOT NULL,
     procesado TEXT
 );
+-- Bloque 7.1: sesiones persistentes ("recordar este dispositivo").
+CREATE TABLE IF NOT EXISTS sesiones_dispositivo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    dispositivo TEXT,
+    creado TEXT NOT NULL,
+    expira TEXT NOT NULL,
+    ultimo_uso TEXT,
+    revocado INTEGER NOT NULL DEFAULT 0
+);
+-- Novedades del día: cambio de parada y notas merch <-> admin.
+CREATE TABLE IF NOT EXISTS novedades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha TEXT NOT NULL,
+    usuario_id INTEGER NOT NULL,
+    tipo TEXT NOT NULL DEFAULT 'nota',
+    tienda TEXT,
+    texto TEXT NOT NULL,
+    resuelta INTEGER NOT NULL DEFAULT 0,
+    momento TEXT NOT NULL
+);
 """
 
 # El mismo esquema para Postgres: sólo cambia el autoincremental y el
@@ -860,6 +883,8 @@ def cambiar_password(uid: int, password: str) -> None:
                           (_hash_pw(password), uid))
         if cur.rowcount == 0:
             raise ValueError("Ese usuario no existe.")
+    # Nueva contraseña: las sesiones viejas dejan de valer (bloque 7.1).
+    revocar_sesiones_usuario(uid)
 
 
 def listar_usuarios() -> list[dict]:
@@ -1680,6 +1705,126 @@ def contar_notas_pendientes(fecha: str = None, uid: int = None) -> int:
     with _conexion() as con:
         fila = con.execute(sql, tuple(params)).fetchone()
     return fila["n"] if fila else 0
+
+
+# ------------------------------------------- sesiones de dispositivo (7.1)
+def _hash_token(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def crear_sesion_dispositivo(uid: int, token: str, dispositivo: str = None,
+                             dias: int = 30) -> int:
+    """Guarda SOLO el hash del token. Devuelve el id de la sesión."""
+    import datetime as _dt
+    token = (token or "").strip()
+    if not token:
+        raise ValueError("Token vacío.")
+    expira = (ahora() + _dt.timedelta(days=dias)).isoformat()
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO sesiones_dispositivo "
+            "(usuario_id,token_hash,dispositivo,creado,expira,revocado) "
+            "VALUES (?,?,?,?,?,0)",
+            (uid, _hash_token(token), (dispositivo or "")[:120] or None,
+             ahora().isoformat(), expira))
+        return cur.lastrowid
+
+
+def sesion_valida(token: str):
+    """Usuario de un token de sesión, o None. Toca 'ultimo_uso' al validar."""
+    token = (token or "").strip()
+    if not token:
+        return None
+    momento = ahora().isoformat()
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT * FROM sesiones_dispositivo WHERE token_hash=? AND "
+            "revocado=0 AND expira>?",
+            (_hash_token(token), momento)).fetchone()
+        if fila is None:
+            return None
+        con.execute("UPDATE sesiones_dispositivo SET ultimo_uso=? WHERE id=?",
+                    (momento, fila["id"]))
+        us = con.execute("SELECT * FROM usuarios WHERE id=? AND activo=1",
+                         (fila["usuario_id"],)).fetchone()
+    return dict(us) if us else None
+
+
+def revocar_sesion(sesion_id: int) -> None:
+    with _conexion() as con:
+        con.execute("UPDATE sesiones_dispositivo SET revocado=1 WHERE id=?",
+                    (sesion_id,))
+
+
+def revocar_sesion_por_token(token: str) -> None:
+    token = (token or "").strip()
+    if not token:
+        return
+    with _conexion() as con:
+        con.execute("UPDATE sesiones_dispositivo SET revocado=1 "
+                    "WHERE token_hash=? AND revocado=0",
+                    (_hash_token(token),))
+
+
+def revocar_sesiones_usuario(uid: int) -> None:
+    with _conexion() as con:
+        con.execute("UPDATE sesiones_dispositivo SET revocado=1 "
+                    "WHERE usuario_id=? AND revocado=0", (uid,))
+
+
+def listar_sesiones_usuario(uid: int) -> list[dict]:
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(
+            "SELECT id, dispositivo, creado, expira, ultimo_uso, revocado "
+            "FROM sesiones_dispositivo WHERE usuario_id=? ORDER BY id DESC",
+            (uid,))]
+
+
+# ------------------------------------------- novedades del día (cambio de
+# parada y notas merch <-> admin)
+TIPOS_NOVEDAD = ("nota", "cambio_parada")
+
+
+def crear_novedad(uid: int, fecha: str, texto: str, tipo: str = "nota",
+                  tienda: str = None) -> int:
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("La novedad está vacía.")
+    if tipo not in TIPOS_NOVEDAD:
+        tipo = "nota"
+    with _conexion() as con:
+        cur = con.execute(
+            "INSERT INTO novedades (fecha,usuario_id,tipo,tienda,texto,"
+            "resuelta,momento) VALUES (?,?,?,?,?,0,?)",
+            (fecha, uid, tipo, (tienda or "").strip() or None, texto,
+             ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_novedades(fecha: str = None, uid: int = None,
+                     solo_pendientes: bool = False) -> list[dict]:
+    sql = "SELECT * FROM novedades"
+    filtros, params = [], []
+    if fecha:
+        filtros.append("fecha=?")
+        params.append(fecha)
+    if uid is not None:
+        filtros.append("usuario_id=?")
+        params.append(uid)
+    if solo_pendientes:
+        filtros.append("resuelta=0")
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY momento, id"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+def marcar_novedad(novedad_id: int, resuelta: bool = True) -> None:
+    with _conexion() as con:
+        con.execute("UPDATE novedades SET resuelta=? WHERE id=?",
+                    (1 if resuelta else 0, novedad_id))
 
 
 # ------------------------------------------------------------ KPIs

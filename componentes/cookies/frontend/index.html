@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+</head>
+<body>
+  <script>
+    const NOMBRE = "glcd_sesion";
+
+    function leer() {
+      const partes = document.cookie.split(";");
+      for (const parte of partes) {
+        const [k, ...v] = parte.trim().split("=");
+        if (k === NOMBRE) {
+          return decodeURIComponent(v.join("="));
+        }
+      }
+      return null;
+    }
+
+    function alRender(event) {
+      const args = (event.detail && event.detail.args) || {};
+      const accion = args.accion || "leer";
+      let resultado = null;
+      if (accion === "leer") {
+        resultado = { token: leer() };
+      } else if (accion === "escribir") {
+        const valor = args.valor || "";
+        const dias = Number(args.dias) || 30;
+        document.cookie = NOMBRE + "=" + encodeURIComponent(valor) +
+          "; max-age=" + (dias * 86400) + "; path=/; SameSite=Lax";
+        resultado = { ok: true };
+      } else if (accion === "borrar") {
+        document.cookie = NOMBRE + "=; max-age=0; path=/; SameSite=Lax";
+        resultado = { ok: true };
+      }
+      Streamlit.setComponentValue(resultado);
+    }
+
+    Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, alRender);
+    Streamlit.setFrameHeight(0);
+  </script>
+</body>
+</html>

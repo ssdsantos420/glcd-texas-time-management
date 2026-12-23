@@ -932,6 +932,20 @@ def generar_reporte_dia(merch_id: int, fecha: str) -> bytes:
                 texto += f": {e['texto']}"
             _parrafo(pdf, texto)
 
+    novedades = db.listar_novedades(fecha)
+    if novedades:
+        nombres = {u["id"]: u["nombre"] for u in db.listar_usuarios()}
+        _seccion(pdf, f"Novedades del día ({len(novedades)})")
+        for n in novedades:
+            autor = nombres.get(n["usuario_id"], "?")
+            tipo = ("Cambio de parada" if n["tipo"] == "cambio_parada"
+                    else "Nota")
+            linea = f"{tipo} ({autor})"
+            if n.get("tienda"):
+                linea += f" · {n['tienda']}"
+            linea += f": {n['texto']}"
+            _parrafo(pdf, linea)
+
     _seccion(pdf, "Totales", alto_despues=55)
     _totales_comprobantes(pdf, len(visitas), confirmadas)
     _totales_millas(pdf, millas)

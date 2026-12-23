@@ -561,6 +561,9 @@ def iniciar_sesion() -> None:
     with st.form("login"):
         usuario = st.text_input("Usuario")
         password = st.text_input("Contraseña", type="password")
+        recordar = st.checkbox("Recordar este dispositivo (30 días)",
+                               help="La sesión queda abierta en este equipo "
+                                    "aunque se cierre el navegador.")
         if st.form_submit_button("Entrar", type="primary"):
             datos = db.autenticar(usuario, password)
             if datos is None:
@@ -573,6 +576,20 @@ def iniciar_sesion() -> None:
                              "desactivada).")
             else:
                 st.session_state["usuario"] = datos
+                if recordar:
+                    try:
+                        import secrets as _secrets
+                        from componentes.cookies import cookie_accion
+                        token = _secrets.token_urlsafe(32)
+                        user_agent = str(st.context.headers.get(
+                            "User-Agent", ""))[:120] or None
+                        db.crear_sesion_dispositivo(datos["id"], token,
+                                                    dispositivo=user_agent)
+                        cookie_accion("escribir", valor=token, dias=30,
+                                      key="cookie_escribir")
+                        st.session_state["token_sesion"] = token
+                    except Exception:
+                        pass  # la sesión funciona igual, sin persistencia
                 st.rerun()
 
 
@@ -1204,6 +1221,68 @@ def bloque_pendientes(yo: dict) -> None:
                     st.rerun()
 
 
+def bloque_novedades(yo: dict, fecha: str, ruta=None,
+                     es_admin: bool = False) -> None:
+    """Novedades del día: cambio de parada y notas merch <-> admin.
+
+    El merchandiser corrige una parada y lo explica; el admin lo ve (y puede
+    resolver). El admin también puede dejar notas para el merchandiser.
+    """
+    es_admin_v = es_admin or yo["rol"].lower() == "admin"
+    st.subheader(f"Novedades del día ({fecha})")
+    novedades = db.listar_novedades(fecha)
+    if novedades:
+        usuarios = {u["id"]: u for u in db.listar_usuarios()}
+        for n in novedades:
+            autor = usuarios.get(n["usuario_id"], {}).get("nombre", "?")
+            tipo_txt = "Cambio de parada" if n["tipo"] == "cambio_parada" \
+                else "Nota"
+            base = f"{tipo_txt} · {autor} · {n['tienda'] or '—'} · " \
+                   f"{n['texto']}"
+            if es_admin_v:
+                c1, c2 = st.columns([5, 1])
+                c1.write(("✓ " if n["resuelta"] else "• ") + base)
+                estado = "Reabrir" if n["resuelta"] else "Resuelta"
+                if c2.button(estado, key=f"nov_res_{n['id']}"):
+                    db.marcar_novedad(n["id"],
+                                      not bool(n["resuelta"]))
+                    st.rerun()
+            else:
+                st.write(("✓ " if n["resuelta"] else "• ") + base)
+    else:
+        st.info("Sin novedades este día.")
+
+    tiendas_ruta = []
+    if ruta is not None:
+        detalle = ruta.get("tiendas_detalle") or []
+        tiendas_ruta = [t["direccion"] or t["numero"] for t in detalle
+                        if t.get("direccion") or t.get("numero")]
+        if not tiendas_ruta:
+            tiendas_ruta = [str(t) for t in ruta.get("tiendas", [])]
+    with st.form(f"form_novedad_{fecha}", clear_on_submit=True):
+        tipo = st.radio("Qué es", ["Nota", "Cambio de parada"],
+                        horizontal=True, key=f"tipo_nov_{fecha}")
+        tienda = st.selectbox("Tienda (si aplica)",
+                              ["—"] + tiendas_ruta,
+                              key=f"tienda_nov_{fecha}")
+        texto = st.text_area("Explicación",
+                             placeholder="La tienda 7207 quedó cerrada y "
+                                         "fui a la 7208 que está a 2 millas…",
+                             key=f"texto_nov_{fecha}")
+        if st.form_submit_button("Guardar novedad"):
+            try:
+                db.crear_novedad(
+                    yo["id"], fecha, texto,
+                    tipo=("cambio_parada" if tipo == "Cambio de parada"
+                          else "nota"),
+                    tienda=None if tienda == "—" else tienda)
+                st.success("Novedad guardada. El otro lado la ve en su "
+                           "pantalla y en el reporte.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+
 def bloque_credito_tienda(yo: dict, ruta) -> None:
     """Etapa B: el merchandiser registra el crédito desde la tienda.
 
@@ -1812,6 +1891,9 @@ def vista_admin(yo: dict) -> None:
                    "quieras.")
         bloque_pendientes(yo)
 
+        st.divider()
+        bloque_novedades(yo, fg, None, es_admin=True)
+
     with pestaña5:
         st.subheader("📍 Ubicaciones y asistencia de hoy")
         st.caption("El GPS registra clock in/out y visitas. Informa a tu "
@@ -2259,6 +2341,8 @@ def vista_merch(yo: dict) -> None:
     st.divider()
     bloque_pendientes(yo)
     st.divider()
+    bloque_novedades(yo, db.hoy(), ruta)
+    st.divider()
 
     if ruta is None:
         st.warning("Aún no tienes ruta asignada para hoy.")
@@ -2642,8 +2726,21 @@ def vista_merch(yo: dict) -> None:
         bloque_sucesos_anteriores(yo)
 
     if st.button("Cerrar sesión"):
-        del st.session_state["usuario"]
-        st.rerun()
+        _cerrar_sesion()
+
+
+def _cerrar_sesion() -> None:
+    """Cierra la sesión y revoca el token de este dispositivo."""
+    try:
+        from componentes.cookies import cookie_accion
+        token = st.session_state.pop("token_sesion", None)
+        if token:
+            db.revocar_sesion_por_token(token)
+        cookie_accion("borrar", key="cookie_borrar")
+    except Exception:
+        pass
+    st.session_state.pop("usuario", None)
+    st.rerun()
 
 
 def _sembrar_admin_inicial() -> None:
@@ -2709,6 +2806,23 @@ def bloque_mi_cuenta(yo: dict) -> None:
                             st.error(f"No se pudo cambiar: {exc}")
                         else:
                             st.success("Contraseña cambiada. Anotala.")
+            # Dispositivos con la sesión guardada (bloque 7.1)
+            try:
+                sesiones = db.listar_sesiones_usuario(yo["id"])
+            except Exception:
+                sesiones = []
+            activas = [s for s in sesiones if not s["revocado"]]
+            if activas:
+                st.caption(f"Dispositivos con sesión abierta: "
+                           f"{len(activas)}")
+                for s in activas:
+                    etiqueta = s.get("dispositivo") or "dispositivo"
+                    ultimo = (s.get("ultimo_uso") or s.get("creado") or "")
+                    c1, c2 = st.columns([4, 1])
+                    c1.write(f"• {etiqueta[:40]} · {ultimo[:10]}")
+                    if c2.button("Revocar", key=f"rev_{s['id']}"):
+                        db.revocar_sesion(s["id"])
+                        st.rerun()
 
 
 def _es_error_de_conexion(exc: Exception) -> bool:
@@ -2753,6 +2867,18 @@ def main() -> None:
         st.caption("📱 Optimizado para celulares y tablets")
     _inyectar_estilos()
     if "usuario" not in st.session_state:
+        # Sesión persistente: si la cookie trae un token válido, entra solo.
+        try:
+            from componentes.cookies import cookie_accion
+            lectura = cookie_accion("leer", key="cookie_leer")
+            if isinstance(lectura, dict) and lectura.get("token"):
+                us = db.sesion_valida(lectura["token"])
+                if us is not None:
+                    st.session_state["usuario"] = us
+                    st.session_state["token_sesion"] = lectura["token"]
+                    st.rerun()
+        except Exception:
+            pass
         iniciar_sesion()
         return
     yo = st.session_state["usuario"]
