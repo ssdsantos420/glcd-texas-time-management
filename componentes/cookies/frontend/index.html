@@ -6,6 +6,7 @@
 <body>
   <script>
     const NOMBRE = "glcd_sesion";
+    let enviado = false;
 
     function leer() {
       const partes = document.cookie.split(";");
@@ -34,7 +35,12 @@
         document.cookie = NOMBRE + "=; max-age=0; path=/; SameSite=Lax";
         resultado = { ok: true };
       }
-      Streamlit.setComponentValue(resultado);
+      // Mandar el valor UNA sola vez por carga: mandarlo en cada render
+      // genera un bucle de recargas (rerun limit) en Streamlit.
+      if (!enviado) {
+        enviado = true;
+        Streamlit.setComponentValue(resultado);
+      }
     }
 
     Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, alRender);

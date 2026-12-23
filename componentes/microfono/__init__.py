@@ -3,6 +3,9 @@
 Usa la API de reconocimiento de voz del navegador (Chrome/Edge en Android,
 Safari en iOS 14.1+). No manda audio a ningún servidor nuestro: lo procesa
 el navegador y nos devuelve el texto transcrito.
+
+El componente está DESACTIVADO por defecto (MERCH_VOZ=1 lo activa): en la
+nube daba error y tiraba la página. Se rehabilita cuando se depure.
 """
 
 import os
@@ -17,4 +20,9 @@ _component = components.declare_component(
 
 def transcribir_voz(idioma: str = "es-ES", key: str = None):
     """Devuelve {'texto': ...} o {'error': ...}, o None si no se usó."""
-    return _component(idioma=idioma, key=key, default=None)
+    if os.environ.get("MERCH_VOZ", "0") != "1":
+        return None
+    try:
+        return _component(idioma=idioma, key=key, default=None)
+    except Exception:
+        return None
