@@ -1138,6 +1138,70 @@ def bloque_eventos(yo: dict, fecha: str, propio: bool = True) -> None:
 
 
 
+def bloque_correccion_hora(yo: dict) -> None:
+    """El merch pide corregir un clock in/out; el admin lo aprueba."""
+    st.subheader("Corregir mi hora")
+    st.caption("¿Olvidaste el clock out o quedó mal? Pedilo acá: el "
+               "administrador lo aprueba y la hora entra al reporte.")
+    with st.form("form_corr_hora", clear_on_submit=True):
+        fecha_c = st.date_input(
+            "Día", value=datetime.strptime(db.hoy(), "%Y-%m-%d").date(),
+            max_value=datetime.strptime(db.hoy(), "%Y-%m-%d").date(),
+            key="corr_fecha")
+        tipo_c = st.radio("Qué marcaje",
+                          ["Salida (clock out)", "Entrada (clock in)"],
+                          horizontal=True, key="corr_tipo")
+        hora_c = st.time_input(
+            "Hora correcta",
+            value=datetime.strptime("17:00", "%H:%M").time(),
+            key="corr_hora")
+        motivo_c = st.text_input("Motivo", key="corr_motivo",
+                                 placeholder="se me olvidó fichar la salida")
+        if st.form_submit_button("Pedir corrección"):
+            try:
+                db.crear_solicitud_hora(
+                    yo["id"], fecha_c.strftime("%Y-%m-%d"),
+                    "out" if "Salida" in tipo_c else "in",
+                    hora_c.strftime("%H:%M"), motivo_c)
+                st.success("Solicitud enviada al administrador.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+    solicitudes = db.listar_solicitudes_hora(uid=yo["id"])
+    if solicitudes:
+        for s in solicitudes[:5]:
+            estado_txt = {"pendiente": "pendiente", "aprobada": "aprobada",
+                          "rechazada": "rechazada"}.get(s["estado"],
+                                                        s["estado"])
+            tipo_txt = "salida" if s["tipo"] == "out" else "entrada"
+            st.write(f"• {s['fecha']} {tipo_txt} → {s['hora_nueva']} "
+                     f"({estado_txt})")
+
+
+def bloque_aprobaciones_hora(yo: dict) -> None:
+    """El admin aprueba o rechaza las correcciones de hora pendientes."""
+    solicitudes = db.listar_solicitudes_hora(estado="pendiente")
+    if not solicitudes:
+        st.info("No hay correcciones pendientes.")
+        return
+    usuarios = {u["id"]: u for u in db.listar_usuarios()}
+    for s in solicitudes:
+        nombre = usuarios.get(s["usuario_id"], {}).get("nombre", "?")
+        original = (f" · marcó {s['hora_original']}"
+                    if s.get("hora_original") else " · no fichó")
+        motivo = f" · {s['motivo']}" if s.get("motivo") else ""
+        tipo_txt = "salida" if s["tipo"] == "out" else "entrada"
+        st.write(f"**{nombre}** · {s['fecha']} · {tipo_txt} → "
+                 f"**{s['hora_nueva']}**{original}{motivo}")
+        c1, c2 = st.columns(2)
+        if c1.button("Aprobar", key=f"apr_{s['id']}"):
+            db.decidir_solicitud_hora(s["id"], True, yo["id"])
+            st.rerun()
+        if c2.button("Rechazar", key=f"rech_{s['id']}"):
+            db.decidir_solicitud_hora(s["id"], False, yo["id"])
+            st.rerun()
+
+
 def bloque_nota_rapida(yo: dict) -> None:
     """Captura sin clasificar: hablar o escribir ahora, ordenar después.
 
@@ -1903,6 +1967,10 @@ def vista_admin(yo: dict) -> None:
         st.divider()
         bloque_novedades(yo, fg, None, es_admin=True)
 
+        st.divider()
+        st.subheader("Correcciones de hora")
+        bloque_aprobaciones_hora(yo)
+
     with pestaña5:
         st.subheader("📍 Ubicaciones y asistencia de hoy")
         st.caption("El GPS registra clock in/out y visitas. Informa a tu "
@@ -2351,6 +2419,8 @@ def vista_merch(yo: dict) -> None:
     bloque_pendientes(yo)
     st.divider()
     bloque_novedades(yo, db.hoy(), ruta)
+    st.divider()
+    bloque_correccion_hora(yo)
     st.divider()
 
     if ruta is None:

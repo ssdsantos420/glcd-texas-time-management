@@ -143,7 +143,7 @@ _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "visita_acuerdos", "visita_tareas", "pods",
                             "gastos", "gastos_fotos", "eventos_dia",
                             "notas_rapidas", "sesiones_dispositivo",
-                            "novedades"})
+                            "novedades", "solicitudes_hora"})
 
 
 def _sentencias(guion: str):
@@ -687,6 +687,21 @@ CREATE TABLE IF NOT EXISTS novedades (
     texto TEXT NOT NULL,
     resuelta INTEGER NOT NULL DEFAULT 0,
     momento TEXT NOT NULL
+);
+-- Correcciones de hora (clock out olvidado o mal cargado): el merch
+-- solicita y el admin aprueba o rechaza.
+CREATE TABLE IF NOT EXISTS solicitudes_hora (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    usuario_id INTEGER NOT NULL,
+    fecha TEXT NOT NULL,
+    tipo TEXT NOT NULL,
+    hora_nueva TEXT NOT NULL,
+    hora_original TEXT,
+    motivo TEXT,
+    estado TEXT NOT NULL DEFAULT 'pendiente',
+    admin_id INTEGER,
+    creado TEXT NOT NULL,
+    decidido TEXT
 );
 """
 
@@ -1825,6 +1840,94 @@ def marcar_novedad(novedad_id: int, resuelta: bool = True) -> None:
     with _conexion() as con:
         con.execute("UPDATE novedades SET resuelta=? WHERE id=?",
                     (1 if resuelta else 0, novedad_id))
+
+
+# ------------------------------------------- correcciones de hora
+def _validar_hora(hora: str) -> str:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", (hora or "").strip())
+    if not m:
+        raise ValueError("La hora debe ser HH:MM (ej. 17:30).")
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if hh > 23 or mm > 59:
+        raise ValueError("La hora no es válida.")
+    return f"{hh:02d}:{mm:02d}"
+
+
+def crear_solicitud_hora(uid: int, fecha: str, tipo: str, hora_nueva: str,
+                         motivo: str = None) -> int:
+    """El merch pide corregir un clock in/out. Queda 'pendiente'."""
+    hora = _validar_hora(hora_nueva)
+    tipo = tipo if tipo in ("in", "out") else "out"
+    with _conexion() as con:
+        pendiente = con.execute(
+            "SELECT id FROM solicitudes_hora WHERE usuario_id=? AND fecha=?"
+            " AND tipo=? AND estado='pendiente'",
+            (uid, fecha, tipo)).fetchone()
+        if pendiente:
+            raise ValueError("Ya hay una corrección pendiente para ese día.")
+        original = con.execute(
+            "SELECT momento FROM marcajes WHERE usuario_id=? AND fecha=? "
+            "AND tipo=?", (uid, fecha, tipo)).fetchone()
+        cur = con.execute(
+            "INSERT INTO solicitudes_hora (usuario_id,fecha,tipo,hora_nueva,"
+            "hora_original,motivo,estado,creado) "
+            "VALUES (?,?,?,?,?,?,'pendiente',?)",
+            (uid, fecha, tipo, hora,
+             (original["momento"][11:16] if original else None),
+             (motivo or "").strip() or None, ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_solicitudes_hora(estado: str = None, uid: int = None,
+                            fecha: str = None) -> list[dict]:
+    sql = "SELECT * FROM solicitudes_hora"
+    filtros, params = [], []
+    if estado:
+        filtros.append("estado=?")
+        params.append(estado)
+    if uid is not None:
+        filtros.append("usuario_id=?")
+        params.append(uid)
+    if fecha:
+        filtros.append("fecha=?")
+        params.append(fecha)
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY creado DESC, id DESC"
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+def decidir_solicitud_hora(solicitud_id: int, aprobar: bool,
+                           admin_id: int) -> None:
+    """Aprueba o rechaza. Al aprobar, el marcaje queda con la hora nueva
+    (se crea si el merch se olvidó de fichar esa salida)."""
+    with _conexion() as con:
+        s = con.execute("SELECT * FROM solicitudes_hora WHERE id=?",
+                        (solicitud_id,)).fetchone()
+        if s is None:
+            raise ValueError("La solicitud no existe.")
+        if s["estado"] != "pendiente":
+            raise ValueError("La solicitud ya fue decidida.")
+        if aprobar:
+            nuevo = f"{s['fecha']}T{s['hora_nueva']}:00"
+            marcaje = con.execute(
+                "SELECT id FROM marcajes WHERE usuario_id=? AND fecha=? "
+                "AND tipo=?", (s["usuario_id"], s["fecha"], s["tipo"])
+            ).fetchone()
+            if marcaje:
+                con.execute("UPDATE marcajes SET momento=? WHERE id=?",
+                            (nuevo, marcaje["id"]))
+            else:
+                con.execute(
+                    "INSERT INTO marcajes (usuario_id,tipo,fecha,momento) "
+                    "VALUES (?,?,?,?)",
+                    (s["usuario_id"], s["tipo"], s["fecha"], nuevo))
+        con.execute(
+            "UPDATE solicitudes_hora SET estado=?, admin_id=?, decidido=? "
+            "WHERE id=?",
+            ("aprobada" if aprobar else "rechazada", admin_id,
+             ahora().isoformat(), solicitud_id))
 
 
 # ------------------------------------------------------------ KPIs
