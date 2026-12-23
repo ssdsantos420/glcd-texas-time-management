@@ -1948,7 +1948,11 @@ def decidir_solicitud_hora(solicitud_id: int, aprobar: bool,
         if s["estado"] != "pendiente":
             raise ValueError("La solicitud ya fue decidida.")
         if aprobar:
-            nuevo = f"{s['fecha']}T{s['hora_nueva']}:00"
+            # Con zona horaria, como los marcajes normales: si no, restar
+            # horas en el PDF falla (naive vs aware).
+            nuevo = datetime.strptime(
+                f"{s['fecha']} {s['hora_nueva']}:00",
+                "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz()).isoformat()
             marcaje = con.execute(
                 "SELECT id FROM marcajes WHERE usuario_id=? AND fecha=? "
                 "AND tipo=?", (s["usuario_id"], s["fecha"], s["tipo"])

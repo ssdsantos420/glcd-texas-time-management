@@ -7,6 +7,7 @@ from uuid import uuid4
 import tests  # noqa: F401  (entorno SQLite temporal)
 
 import database as db
+import pdf_report
 
 
 class CorreccionesBase(unittest.TestCase):
@@ -53,9 +54,19 @@ class SolicitudTests(CorreccionesBase):
         salida = self.salida()
         self.assertIsNotNone(salida)
         self.assertIn("T17:45:00", salida["momento"])
+        # con zona horaria (regresión: naive rompía el PDF al restar horas)
+        self.assertGreater(len(salida["momento"]), 19)
         sol = db.listar_solicitudes_hora(uid=self.uid)[0]
         self.assertEqual(sol["estado"], "aprobada")
         self.assertEqual(sol["admin_id"], self.admin)
+
+    def test_reporte_no_rompe_con_hora_corregida(self):
+        # El bug reportado: aprobar una salida y generar el PDF del día.
+        db.registrar_marcaje(self.uid, "in")
+        sid = db.crear_solicitud_hora(self.uid, self.fecha, "out", "17:45")
+        db.decidir_solicitud_hora(sid, True, self.admin)
+        pdf = pdf_report.generar_reporte_dia(self.uid, self.fecha)
+        self.assertEqual(pdf[:4], b"%PDF")
 
     def test_aprobar_con_marcaje_lo_corrige(self):
         db.registrar_marcaje(self.uid, "out")

@@ -3077,18 +3077,30 @@ def main() -> None:
         st.caption("📱 Optimizado para celulares y tablets")
     _inyectar_estilos()
     if "usuario" not in st.session_state:
-        # Sesión persistente: si la cookie trae un token válido, entra solo.
+        # Sesión persistente: se lee la cookie primero del lado del
+        # servidor (st.context.cookies) y, si no, con el componente propio.
+        token = None
         try:
-            from componentes.cookies import cookie_accion
-            lectura = cookie_accion("leer", key="cookie_leer")
-            if isinstance(lectura, dict) and lectura.get("token"):
-                us = db.sesion_valida(lectura["token"])
+            token = (st.context.cookies or {}).get("glcd_sesion")
+        except Exception:
+            token = None
+        if not token:
+            try:
+                from componentes.cookies import cookie_accion
+                lectura = cookie_accion("leer", key="cookie_leer")
+                if isinstance(lectura, dict):
+                    token = lectura.get("token")
+            except Exception:
+                pass
+        if token:
+            try:
+                us = db.sesion_valida(token)
                 if us is not None:
                     st.session_state["usuario"] = us
-                    st.session_state["token_sesion"] = lectura["token"]
+                    st.session_state["token_sesion"] = token
                     st.rerun()
-        except Exception:
-            pass
+            except Exception:
+                pass
         iniciar_sesion()
         return
     yo = st.session_state["usuario"]
