@@ -1202,6 +1202,44 @@ def bloque_aprobaciones_hora(yo: dict) -> None:
             st.rerun()
 
 
+def bloque_embarques_tienda(yo: dict) -> None:
+    """Pedidos de una tienda según el seguimiento de GLCD + comentarios."""
+    st.subheader("Pedidos de la tienda (GLCD)")
+    numero = st.text_input("Número de tienda", key="emb_tienda_num",
+                           placeholder="7422")
+    if not numero.strip():
+        st.info("Escribí el número de la tienda para ver sus pedidos.")
+        return
+    filas = db.listar_embarques(activo=True, buscar=numero.strip(),
+                                limite=100)
+    filas = [e for e in filas
+             if str(e.get("tienda") or "") == numero.strip()]
+    if not filas:
+        st.info(f"No hay embarques para la tienda {numero.strip()}.")
+        return
+    for e in filas:
+        titulo = (f"Orden {e['orden_id']} · {e['est']} · "
+                  f"{e.get('inv') or 'sin factura'}")
+        with st.expander(titulo):
+            st.write(f"**Cajas:** {e.get('n_cajas') or 0} · "
+                     f"**Envío:** {e.get('f_envio') or '—'} · "
+                     f"**Entrega:** {e.get('f_entrega') or '—'}")
+            for c in db.listar_comentarios_embarque(e["orden_id"]):
+                st.write(f"• {c['texto']} ({c['tipo']})")
+            with st.form(f"form_com_m_{e['orden_id']}", clear_on_submit=True):
+                texto_c = st.text_input("Comentario / incidencia")
+                tipo_c = st.radio("Tipo", ["comentario", "incidencia"],
+                                  horizontal=True,
+                                  key=f"tipo_com_m_{e['orden_id']}")
+                if st.form_submit_button("Guardar"):
+                    try:
+                        db.crear_comentario_embarque(e["orden_id"], yo["id"],
+                                                     texto_c, tipo_c)
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+
 def bloque_nota_rapida(yo: dict) -> None:
     """Captura sin clasificar: hablar o escribir ahora, ordenar después.
 
@@ -1489,9 +1527,9 @@ def vista_admin(yo: dict) -> None:
     c4.metric("Fecha", hoy)
 
     (pestaña_kpis, pestaña_creditos, pestaña_sucesos, pestaña_exp, pestaña1,
-     pestaña2, pestaña3, pestaña4, pestaña5) = st.tabs(
+     pestaña2, pestaña3, pestaña4, pestaña5, pestaña6) = st.tabs(
         ["Resumen", "Créditos", "Sucesos", "Expediente", "Rutas", "Usuarios",
-         "Incidencias", "Reportes", "📍 Ubicaciones"])
+         "Incidencias", "Reportes", "📍 Ubicaciones", "Embarques"])
 
     # ------------------------------------------------ KPIs con gráficas
     with pestaña_kpis:
@@ -1971,6 +2009,97 @@ def vista_admin(yo: dict) -> None:
         st.subheader("Correcciones de hora")
         bloque_aprobaciones_hora(yo)
 
+    with pestaña6:
+        st.subheader("Embarques GLCD")
+        st.caption("Espejo del seguimiento de GLCD (solo lectura): pedidos, "
+                   "facturas, trackings y comentarios propios. Nada se envía "
+                   "de vuelta a su página.")
+        if st.button("Actualizar desde GLCD", type="primary"):
+            try:
+                import glcd_track
+                res = glcd_track.sincronizar_embarques()
+                st.success(f"Actualizado: {res['agregados']} nuevos, "
+                           f"{res['actualizados']} al día, "
+                           f"{res['desactivados']} fuera del origen.")
+            except Exception as exc:
+                st.error(f"No se pudo actualizar: {exc}")
+        ultima = db.ultima_consulta_embarques()
+        if ultima:
+            st.caption(f"Última consulta: {ultima[:16].replace('T', ' ')}")
+
+        med = db.medidor_embarques()
+        if med["total"] == 0:
+            st.info("Todavía no hay embarques cargados. Tocá 'Actualizar "
+                    "desde GLCD'.")
+        else:
+            cols = st.columns(4)
+            cols[0].metric("Órdenes", med["total"])
+            cols[1].metric("Excepción UPS", med["con_excepcion"])
+            cols[2].metric("Incidencias abiertas",
+                           med["incidencias_abiertas"])
+            cols[3].metric("Estatus distintos", len(med["por_estatus"]))
+            if med["tiendas_afectadas"]:
+                st.subheader("Tiendas más afectadas")
+                st.dataframe(pd.DataFrame(med["tiendas_afectadas"]),
+                             use_container_width=True)
+
+            est_sel = st.selectbox("Estatus",
+                                   ["Todos"] + sorted(med["por_estatus"]),
+                                   key="emb_est")
+            buscar = st.text_input("Buscar tienda / ciudad / orden",
+                                   key="emb_q")
+            filas = db.listar_embarques(
+                activo=True,
+                est=None if est_sel == "Todos" else est_sel,
+                buscar=buscar or None, limite=200)
+            nombres_emb = {u["id"]: u["nombre"]
+                           for u in db.listar_usuarios()}
+            import json as _json_emb
+            for e in filas:
+                titulo = (f"{e['orden_id']} · {e['tienda']} · {e['city']}"
+                          f" · {e['est']}")
+                with st.expander(titulo):
+                    st.write(f"**Factura:** {e.get('inv') or '—'} · "
+                             f"**Cajas:** {e.get('n_cajas') or 0} · "
+                             f"**Envío:** {e.get('f_envio') or '—'} · "
+                             f"**Entrega:** {e.get('f_entrega') or '—'}")
+                    try:
+                        cajas = _json_emb.loads(e["cajas"]) \
+                            if e.get("cajas") else []
+                    except Exception:
+                        cajas = []
+                    for i, c in enumerate(cajas, 1):
+                        t = c.get("t") if isinstance(c, dict) else None
+                        if t:
+                            st.write(
+                                f"{i}. [UPS {t}]"
+                                f"(https://www.ups.com/track?loc=en_US"
+                                f"&tracknum={t}&requester=ST)")
+                    for c in db.listar_comentarios_embarque(e["orden_id"]):
+                        autor = nombres_emb.get(c["usuario_id"], "?")
+                        marca = "✓" if c["resuelta"] else "•"
+                        st.write(f"{marca} {autor}: {c['texto']} "
+                                 f"({c['tipo']})")
+                        if c["tipo"] == "incidencia" and not c["resuelta"]:
+                            if st.button("Marcar resuelta",
+                                         key=f"res_com_{c['id']}"):
+                                db.marcar_comentario_resuelto(c["id"], True)
+                                st.rerun()
+                    with st.form(f"form_com_{e['orden_id']}",
+                                 clear_on_submit=True):
+                        texto_c = st.text_input("Comentario / incidencia")
+                        tipo_c = st.radio("Tipo", ["comentario",
+                                                   "incidencia"],
+                                          horizontal=True,
+                                          key=f"tipo_com_{e['orden_id']}")
+                        if st.form_submit_button("Guardar"):
+                            try:
+                                db.crear_comentario_embarque(
+                                    e["orden_id"], yo["id"], texto_c, tipo_c)
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+
     with pestaña5:
         st.subheader("📍 Ubicaciones y asistencia de hoy")
         st.caption("El GPS registra clock in/out y visitas. Informa a tu "
@@ -2421,6 +2550,8 @@ def vista_merch(yo: dict) -> None:
     bloque_novedades(yo, db.hoy(), ruta)
     st.divider()
     bloque_correccion_hora(yo)
+    st.divider()
+    bloque_embarques_tienda(yo)
     st.divider()
 
     if ruta is None:

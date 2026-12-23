@@ -1,9 +1,10 @@
 streamlit>=1.67,<2.0
 streamlit-geolocation>=0.0.10  # GPS del navegador para el clock in/out
-psycopg[binary]>=3.1,<4.0      # Postgres (Supabase) cuando hay DATABASE_URL
 fpdf2>=2.8.1,<3.0
 Pillow>=11.0
 pandas>=2.2,<4.0
 tzdata>=2024.1
 certifi>=2024.1      # certificados para medir distancias por HTTPS (OSRM)
+psycopg[binary]>=3.2  # Postgres cuando hay DATABASE_URL
 # pillow-heif>=0.18    # descomentar solo si los iPhone suben .HEIC
+requests>=2.31

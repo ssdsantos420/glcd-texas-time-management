@@ -143,7 +143,8 @@ _TABLAS_CON_ID = frozenset({"usuarios", "rutas", "visitas", "incidencias",
                             "visita_acuerdos", "visita_tareas", "pods",
                             "gastos", "gastos_fotos", "eventos_dia",
                             "notas_rapidas", "sesiones_dispositivo",
-                            "novedades", "solicitudes_hora"})
+                            "novedades", "solicitudes_hora",
+                            "embarques", "comentarios_embarque"})
 
 
 def _sentencias(guion: str):
@@ -702,6 +703,43 @@ CREATE TABLE IF NOT EXISTS solicitudes_hora (
     admin_id INTEGER,
     creado TEXT NOT NULL,
     decidido TEXT
+);
+-- Bloque 11: espejo de los embarques de GLCD (solo lectura) y comentarios
+-- propios sobre esos pedidos.
+CREATE TABLE IF NOT EXISTS embarques (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    orden_id TEXT NOT NULL UNIQUE,
+    tienda TEXT,
+    city TEXT,
+    state TEXT,
+    zip TEXT,
+    street TEXT,
+    banner TEXT,
+    grupo TEXT,
+    prio TEXT,
+    est TEXT,
+    n_cajas INTEGER,
+    cajas_conf INTEGER,
+    ent INTEGER,
+    f_ultimo TEXT,
+    f_envio TEXT,
+    f_entrega TEXT,
+    ups_st TEXT,
+    inv TEXT,
+    adicional TEXT,
+    exc TEXT,
+    cajas TEXT,
+    activo INTEGER NOT NULL DEFAULT 1,
+    consultado TEXT
+);
+CREATE TABLE IF NOT EXISTS comentarios_embarque (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    orden_id TEXT NOT NULL,
+    usuario_id INTEGER NOT NULL,
+    tipo TEXT NOT NULL DEFAULT 'comentario',
+    texto TEXT NOT NULL,
+    resuelta INTEGER NOT NULL DEFAULT 0,
+    momento TEXT NOT NULL
 );
 """
 
@@ -1928,6 +1966,188 @@ def decidir_solicitud_hora(solicitud_id: int, aprobar: bool,
             "WHERE id=?",
             ("aprobada" if aprobar else "rechazada", admin_id,
              ahora().isoformat(), solicitud_id))
+
+
+def configuracion(nombre: str, por_defecto=None):
+    """Valor de configuración: entorno -> .env.local -> secretos."""
+    valor = os.environ.get(nombre)
+    if valor:
+        return valor
+    valor = _parsear_archivo_env(ENV_FILE).get(nombre)
+    if valor:
+        return valor
+    valor = _desde_secrets(nombre)
+    return valor if valor else por_defecto
+
+
+# ------------------------------------------- embarques GLCD (bloque 11)
+def guardar_embarques(filas: list, consultado: str) -> dict:
+    """Upsert del espejo de embarques. Las órdenes que ya no vienen se
+    desactivan (nunca se borran: los comentarios dependen de la orden)."""
+    import json as _json
+    agregados = actualizados = desactivados = 0
+    presentes = set()
+    with _conexion() as con:
+        for f in filas:
+            oid = str(f.get("id") or f.get("orden_id") or "").strip()
+            if not oid:
+                continue
+            presentes.add(oid)
+            exc = f.get("exc")
+            exc_txt = _json.dumps(exc, ensure_ascii=False) \
+                if isinstance(exc, (list, dict)) else None
+            cajas = f.get("cajas")
+            cajas_txt = _json.dumps(cajas, ensure_ascii=False) \
+                if isinstance(cajas, list) else None
+            valores = (
+                f.get("tienda"), f.get("city"), f.get("state"),
+                f.get("zip"), f.get("street"), f.get("banner"),
+                str(f.get("grupo")) if f.get("grupo") is not None else None,
+                f.get("prio"), f.get("est"), f.get("nCajas"),
+                1 if f.get("cajasConf") else 0, f.get("ent"),
+                f.get("fUlt"), f.get("fEnvio"), f.get("fEntrega"),
+                f.get("upsSt"), f.get("inv"), f.get("adicional"),
+                exc_txt, cajas_txt,
+            )
+            existente = con.execute(
+                "SELECT id FROM embarques WHERE orden_id=?", (oid,)
+            ).fetchone()
+            if existente:
+                con.execute(
+                    "UPDATE embarques SET tienda=?,city=?,state=?,zip=?,"
+                    "street=?,banner=?,grupo=?,prio=?,est=?,n_cajas=?,"
+                    "cajas_conf=?,ent=?,f_ultimo=?,f_envio=?,f_entrega=?,"
+                    "ups_st=?,inv=?,adicional=?,exc=?,cajas=?,activo=1,"
+                    "consultado=? WHERE orden_id=?",
+                    (*valores, consultado, oid))
+                actualizados += 1
+            else:
+                con.execute(
+                    "INSERT INTO embarques (orden_id,tienda,city,state,zip,"
+                    "street,banner,grupo,prio,est,n_cajas,cajas_conf,ent,"
+                    "f_ultimo,f_envio,f_entrega,ups_st,inv,adicional,exc,"
+                    "cajas,activo,consultado) VALUES "
+                    "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)",
+                    (oid, *valores, consultado))
+                agregados += 1
+        viejas = [f["orden_id"] for f in con.execute(
+            "SELECT orden_id FROM embarques WHERE activo=1")]
+        for oid in viejas:
+            if oid not in presentes:
+                con.execute("UPDATE embarques SET activo=0 WHERE orden_id=?",
+                            (oid,))
+                desactivados += 1
+    return {"agregados": agregados, "actualizados": actualizados,
+            "desactivados": desactivados}
+
+
+def listar_embarques(activo: bool = True, est: str = None,
+                     buscar: str = None, limite: int = 500) -> list[dict]:
+    sql = "SELECT * FROM embarques"
+    filtros, params = [], []
+    if activo:
+        filtros.append("activo=1")
+    if est:
+        filtros.append("est=?")
+        params.append(est)
+    if buscar:
+        parte = f"%{buscar}%"
+        filtros.append("(orden_id LIKE ? OR tienda LIKE ? OR city LIKE ?)")
+        params.extend([parte, parte, parte])
+    if filtros:
+        sql += " WHERE " + " AND ".join(filtros)
+    sql += " ORDER BY orden_id LIMIT ?"
+    params.append(limite)
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(sql, tuple(params))]
+
+
+def obtener_embarque(orden_id: str):
+    with _conexion() as con:
+        fila = con.execute("SELECT * FROM embarques WHERE orden_id=?",
+                           (orden_id,)).fetchone()
+    return dict(fila) if fila else None
+
+
+def ultima_consulta_embarques():
+    with _conexion() as con:
+        fila = con.execute("SELECT MAX(consultado) AS u FROM embarques"
+                           ).fetchone()
+    return fila["u"] if fila else None
+
+
+def crear_comentario_embarque(orden_id: str, uid: int, texto: str,
+                              tipo: str = "comentario") -> int:
+    texto = (texto or "").strip()
+    if not texto:
+        raise ValueError("El comentario está vacío.")
+    if tipo not in ("comentario", "incidencia"):
+        tipo = "comentario"
+    with _conexion() as con:
+        existe = con.execute("SELECT id FROM embarques WHERE orden_id=?",
+                             (orden_id,)).fetchone()
+        if existe is None:
+            raise ValueError("Esa orden no existe en los embarques.")
+        cur = con.execute(
+            "INSERT INTO comentarios_embarque "
+            "(orden_id,usuario_id,tipo,texto,resuelta,momento) "
+            "VALUES (?,?,?,?,0,?)",
+            (orden_id, uid, tipo, texto, ahora().isoformat()))
+        return cur.lastrowid
+
+
+def listar_comentarios_embarque(orden_id: str) -> list[dict]:
+    with _conexion() as con:
+        return [dict(f) for f in con.execute(
+            "SELECT * FROM comentarios_embarque WHERE orden_id=? "
+            "ORDER BY momento, id", (orden_id,))]
+
+
+def marcar_comentario_resuelto(comentario_id: int,
+                               resuelta: bool = True) -> None:
+    with _conexion() as con:
+        con.execute("UPDATE comentarios_embarque SET resuelta=? WHERE id=?",
+                    (1 if resuelta else 0, comentario_id))
+
+
+def medidor_embarques() -> dict:
+    """Métricas de cómo llega la mercancía: estatus, excepciones UPS e
+    incidencias abiertas, con las tiendas más afectadas."""
+    with _conexion() as con:
+        filas = con.execute(
+            "SELECT * FROM embarques WHERE activo=1").fetchall()
+        incs = con.execute(
+            "SELECT orden_id, COUNT(*) AS n FROM comentarios_embarque "
+            "WHERE tipo='incidencia' AND resuelta=0 GROUP BY orden_id"
+        ).fetchall()
+    abiertas = {f["orden_id"]: f["n"] for f in incs}
+    por_estatus: dict = {}
+    con_excepcion = 0
+    afectadas: dict = {}
+    for f in filas:
+        est = f["est"] or "Sin estatus"
+        por_estatus[est] = por_estatus.get(est, 0) + 1
+        es_excepcion = est == "Excepción UPS"
+        if es_excepcion:
+            con_excepcion += 1
+        incs_tienda = abiertas.get(f["orden_id"], 0)
+        if es_excepcion or incs_tienda:
+            clave = (f["tienda"] or "?") + "|" + (f["city"] or "?")
+            reg = afectadas.setdefault(clave, {
+                "tienda": f["tienda"] or "?", "city": f["city"] or "?",
+                "excepciones": 0, "incidencias": 0})
+            if es_excepcion:
+                reg["excepciones"] += 1
+            reg["incidencias"] += incs_tienda
+    tiendas = sorted(afectadas.values(),
+                     key=lambda r: -(r["excepciones"] + r["incidencias"]))
+    return {
+        "total": len(filas),
+        "por_estatus": por_estatus,
+        "con_excepcion": con_excepcion,
+        "incidencias_abiertas": sum(abiertas.values()),
+        "tiendas_afectadas": tiendas[:20],
+    }
 
 
 # ------------------------------------------------------------ KPIs
