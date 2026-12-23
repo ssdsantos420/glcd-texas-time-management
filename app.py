@@ -1048,8 +1048,13 @@ def bloque_gastos(yo: dict, fecha: str, propio: bool = True) -> None:
         voz = transcribir_voz(idioma="es-ES", key=f"voz_{fecha}")
         if isinstance(voz, dict):
             if voz.get("texto"):
-                st.session_state[f"nl_gasto_{fecha}"] = voz["texto"]
-                st.rerun()
+                # El componente repite su valor en cada render: procesar el
+                # dictado una sola vez (si no, la app entra en bucle).
+                clave_voz = f"ultima_voz_{fecha}"
+                if voz["texto"] != st.session_state.get(clave_voz):
+                    st.session_state[clave_voz] = voz["texto"]
+                    st.session_state[f"nl_gasto_{fecha}"] = voz["texto"]
+                    st.rerun()
             elif voz.get("error"):
                 st.caption("El dictado por voz no está disponible en este "
                            "navegador (usá Chrome en Android o Safari en "
@@ -1145,8 +1150,12 @@ def bloque_nota_rapida(yo: dict) -> None:
                 from componentes.microfono import transcribir_voz
                 voz = transcribir_voz(idioma="es-ES", key="voz_nota")
                 if isinstance(voz, dict) and voz.get("texto"):
-                    st.session_state["nota_rapida_texto"] = voz["texto"]
-                    st.rerun()
+                    # Procesar cada dictado una sola vez (evita el bucle).
+                    if voz["texto"] != st.session_state.get(
+                            "ultima_voz_nota"):
+                        st.session_state["ultima_voz_nota"] = voz["texto"]
+                        st.session_state["nota_rapida_texto"] = voz["texto"]
+                        st.rerun()
             except Exception:
                 pass
             texto = st.text_area(
